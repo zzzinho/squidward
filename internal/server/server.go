@@ -204,6 +204,7 @@ func (s *server) claim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	only := api.Caller(r.URL.Query().Get("caller"))
+	stream := r.URL.Query().Get("stream") == "true"
 	var claim *api.Claim
 	var state store.State
 	err := poll(r, func() (bool, error) {
@@ -212,7 +213,7 @@ func (s *server) claim(w http.ResponseWriter, r *http.Request) {
 			return true, nil
 		}
 		var err error
-		claim, state, err = s.store.Claim(r.Context(), target, only, r.Header.Get(api.WorkerHeader))
+		claim, state, err = s.store.Claim(r.Context(), target, stream, only, r.Header.Get(api.WorkerHeader))
 		return claim != nil, err
 	})
 	if err != nil {
@@ -222,7 +223,7 @@ func (s *server) claim(w http.ResponseWriter, r *http.Request) {
 	if claim == nil {
 		var waiting []api.CallerBacklog
 		if only != "" {
-			if waiting, err = s.store.Waiting(r.Context(), target); err != nil {
+			if waiting, err = s.store.Waiting(r.Context(), target, stream); err != nil {
 				s.fail(w, err)
 				return
 			}
@@ -234,7 +235,7 @@ func (s *server) claim(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, api.ClaimMiss{Waiting: waiting})
 		return
 	}
-	s.log.Info("job claimed", "job", claim.ID, "caller", state.Caller, "target", state.Target, "model", state.Model, "attempts", state.Attempts)
+	s.log.Info("job claimed", "job", claim.ID, "caller", state.Caller, "target", state.Target, "model", state.Model, "stream", stream, "attempts", state.Attempts)
 	writeJSON(w, http.StatusOK, claim)
 }
 

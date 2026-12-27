@@ -259,7 +259,7 @@ func wait(d time.Duration) step    { return func(*harness) { time.Sleep(d) } }
 // reassign 은 임대가 끝난 작업을 다른 세션이 가져간 상황.
 func reassign(h *harness) {
 	advance(2 * lease)(h)
-	if c, _, err := h.st.Claim(context.Background(), api.TargetSession, "", ""); err != nil || c == nil {
+	if c, _, err := h.st.Claim(context.Background(), api.TargetSession, false, "", ""); err != nil || c == nil {
 		h.t.Fatalf("reassign: %v %v", c, err)
 	}
 }

@@ -80,7 +80,7 @@ func (h *harness) job(status api.Status, req api.JobRequest, result, reason stri
 	if status == api.Queued {
 		return id
 	}
-	claim, _, err := h.st.Claim(ctx, cmp.Or(req.Target, api.TargetWorker), "", "w1")
+	claim, _, err := h.st.Claim(ctx, cmp.Or(req.Target, api.TargetWorker), req.Stream, "", "w1")
 	if err != nil || claim.ID != id {
 		h.t.Fatalf("claim: %v %v", claim, err)
 	}
