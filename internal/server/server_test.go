@@ -23,7 +23,11 @@ type fixture struct {
 }
 
 func newServer(t *testing.T) fixture {
-	st, err := store.Open(filepath.Join(t.TempDir(), "jobs.db"), store.Options{Lease: time.Minute, TTL: time.Hour, MaxAttempts: 3})
+	return newServerWith(t, store.Options{Lease: time.Minute, TTL: time.Hour, MaxAttempts: 3})
+}
+
+func newServerWith(t *testing.T, opts store.Options) fixture {
+	st, err := store.Open(filepath.Join(t.TempDir(), "jobs.db"), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,6 +101,13 @@ func TestRequests(t *testing.T) {
 		{"같은 키에 다른 내용은 거절", "POST", "/v1/jobs", "caller", "used", `{"model":"m","prompt":"other"}`, 409},
 		{"현재 것이 아닌 임대 토큰의 finish 는 거절", "POST", "/v1/worker/jobs/x/finish", "worker", "", `{"lease_token":"old","outcome":{"kind":"success"}}`, 409},
 		{"없는 작업 조회는 404", "GET", "/v1/jobs/none", "caller", "", "", 404},
+		{"없는 작업의 스트림은 404", "GET", "/v1/jobs/none/stream", "caller", "", "", 404},
+		{"키 없는 stream 등록은 거절", "POST", "/v1/jobs", "", "", `{"model":"m","prompt":"p","stream":true}`, 401},
+		{"session 작업의 stream 은 거절", "POST", "/v1/jobs", "caller", "", `{"target":"session","prompt":"p","stream":true}`, 400},
+		{"같은 키에 stream 만 다른 요청은 거절", "POST", "/v1/jobs", "caller", "used", `{"model":"m","prompt":"p","stream":true}`, 409},
+		{"호출자 토큰의 chunk 는 거절", "POST", "/v1/worker/jobs/x/chunk", "caller", "", "", 401},
+		{"음수 offset 의 chunk 는 거절", "POST", "/v1/worker/jobs/x/chunk", "worker", "", `{"lease_token":"t","offset":-1,"text":"a"}`, 400},
+		{"없는 작업의 chunk 는 409", "POST", "/v1/worker/jobs/x/chunk", "worker", "", `{"lease_token":"t","offset":0,"text":"a"}`, 409},
 		{"두 번째 호출자의 토큰으로 등록", "POST", "/v1/jobs", "other", "", job, 202},
 		{"다른 호출자가 쓴 멱등 키와 다른 내용은 새 작업", "POST", "/v1/jobs", "other", "used", `{"model":"m","prompt":"other"}`, 202},
 	}
@@ -208,6 +219,7 @@ func TestOtherCallersJobLooksMissing(t *testing.T) {
 	}{
 		{"등록한 호출자는 조회 가능", "caller", "/v1/jobs/" + job.ID, 200},
 		{"다른 호출자는 404", "other", "/v1/jobs/" + job.ID, 404},
+		{"다른 호출자의 스트림도 404", "other", "/v1/jobs/" + job.ID + "/stream", 404},
 		{"다른 호출자의 long poll 은 기다리지 않고 404", "other", "/v1/jobs/" + job.ID + "?wait=30", 404},
 	}
 	for _, tt := range tests {
