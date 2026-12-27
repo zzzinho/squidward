@@ -19,7 +19,7 @@ export TMPDIR=$T/tmp
 WORKER_TOKEN=$(openssl rand -hex 24)
 ADMIN_TOKEN=$(openssl rand -hex 24)
 export SQUIDWARD_WORKER_TOKEN=$WORKER_TOKEN SQUIDWARD_ADMIN_TOKEN=$ADMIN_TOKEN
-SCENARIOS="a b c d e f g h i j k l m n o p q r s t u v w x y z aa ab"
+SCENARIOS="a b c d e f g h i j k l m n o p q r s t u v w x y z aa ab ac ad ae"
 GROUPS_PIDS=()
 
 descendants() {
@@ -620,6 +620,69 @@ group_agent() { # ab
 	fi
 }
 
+stream_job() { jq -nc --arg m "$MODEL" --arg p "$1" '{model:$m,prompt:$p,stream:true}'; }
+# SSE 파일을 {event, data} JSON 줄로 변환
+sse() { awk '/^event: /{e=substr($0,8)} /^data: /{printf "{\"event\":\"%s\",\"data\":%s}\n", e, substr($0,7)}' "$1"; }
+# 마지막 reset 뒤의 조각을 이은 글이 done 의 result 와 같으면 same. 첫 이벤트와 마지막 이벤트, 조각 수도 표시
+verdict() {
+	sse "$1" | jq -rs '(reduce .[] as $e (""; if $e.event == "reset" then "" elif $e.event == "delta" then . + $e.data.text else . end)) as $text
+		| "\(.[0].event) \(.[-1].event) \(if $text != "" and $text == .[-1].data.result then "same" else "different" end) \(map(select(.event == "delta")) | length)"'
+}
+first_delta() { # SSE 파일. 첫 조각까지 대기
+	local i
+	for i in $(seq 300); do
+		grep -q '^event: delta' "$1" 2>/dev/null && return
+		sleep 0.1
+	done
+	return 1
+}
+
+group_stream() { # ac, ad, ae
+	start_server
+	start_worker w "$HOME"
+	local slow sid at got first last same n pid i
+
+	# ad: 비동기 작업이 도는 중에도 스트리밍이 시작됨.
+	submit "$(job 'Write the numbers from 1 to 400 in order, separated by spaces. Do not skip any.')"
+	slow=$ID
+	for i in $(seq 100); do
+		[ "$(db "select status from jobs where id='$slow'")" = running ] && break
+		sleep 0.1
+	done
+	curl -sN -m 90 "$URL/v1/jobs" -H "Authorization: Bearer $BLOG_KEY" -d "$(stream_job 'Write four paragraphs about the sea.')" >"$D/live.sse" &
+	pid=$!
+	first_delta "$D/live.sse"
+	sid=$(sse "$D/live.sse" | jq -rs '.[0].data.id')
+	at="$(db "select status from jobs where id='$sid'") $(db "select status from jobs where id='$slow'")"
+	[ "$at" = "running running" ]
+	report ad $? "첫 조각이 도착했을 때의 상태: 스트리밍=${at% *}, 먼저 등록한 비동기=${at#* }"
+
+	# ac: 실행 중에 조각이 도착하고, 이어 붙이면 조회한 결과와 같음.
+	wait "$pid"
+	read -r first last same n <<<"$(verdict "$D/live.sse")"
+	call GET "/v1/jobs/$sid" "$BLOG_KEY" ""
+	got=$(sse "$D/live.sse" | jq -rs '.[-1].data.result')
+	[ "${at% *} $first $last $same" = "running job done same" ] && [ "$n" -ge 3 ] && [ "$got" = "$(field .result)" ]
+	report ac $? "조각 ${n}개, 첫 이벤트=$first, 마지막 이벤트=$last, 이은 조각과 결과=$same, 조회한 결과와 같음=$([ "$got" = "$(field .result)" ] && echo yes || echo no)"
+
+	# ae: 도중에 서버가 다시 시작해도 재접속하면 실행 중인 답을 처음부터 받음.
+	curl -sN -m 90 "$URL/v1/jobs" -H "Authorization: Bearer $BLOG_KEY" -d "$(stream_job 'Write twelve paragraphs about the history of ships.')" >"$D/cut.sse" &
+	pid=$!
+	first_delta "$D/cut.sse"
+	sid=$(sse "$D/cut.sse" | jq -rs '.[0].data.id')
+	kill "$SERVER_PID"
+	wait "$SERVER_PID" "$pid" 2>/dev/null
+	start_server --addr "${URL#http://}"
+	curl -sN -m 90 "$URL/v1/jobs/$sid/stream" -H "Authorization: Bearer $BLOG_KEY" >"$D/again.sse" &
+	pid=$!
+	first_delta "$D/again.sse"
+	at=$(db "select status || ' ' || attempts from jobs where id='$sid'")
+	wait "$pid"
+	read -r first last same n <<<"$(verdict "$D/again.sse")"
+	[ "$at $first $last $same" = "running 0 job done same" ] && ! grep -q '^event: done' "$D/cut.sse"
+	report ae $? "재접속 뒤 첫 조각 때의 상태(차감)=$at, 조각 ${n}개, 이은 조각과 결과=$same, 끊긴 스트림의 done=$(grep -c '^event: done' "$D/cut.sse")"
+}
+
 # ---- 실행 ----
 
 START=$(date +%s)
@@ -646,7 +709,7 @@ run_wave() { # 그룹 이름. claude 동시 실행 4개 이하가 되도록 묶�
 run_wave basic schema offline kill
 run_wave model logout tools mention
 run_wave admin service session callers keys
-run_wave agent
+run_wave agent stream
 
 failed=0
 for s in $SCENARIOS; do
