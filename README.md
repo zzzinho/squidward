@@ -21,7 +21,7 @@ squidward의 해법은 둘 사이의 작업 큐.
 
 squidward가 필요 없는 경우:
 
-- LLM API 키가 있고 프로그램에서 API 접속이 가능한 경우: API 직접 호출 권장
+- LLM API 키가 있고 프로그램에서 API 접속이 가능하며, 크레딧 소진 뒤의 대체 처리가 필요 없는 경우: API 직접 호출 권장
 - 프로그램과 LLM 머신을 같은 VPN에 둘 수 있는 경우: 더 단순하고 빠른 직접 연결 권장
 
 ## 구조
@@ -36,8 +36,12 @@ flowchart LR
         ui["관리자 웹 UI<br/>별도 포트"]
         db[("SQLite<br/>작업 큐와 결과")]
         api --> db
+        consumer["API 처리<br/>API 키가 있을 때"]
         ui --> db
+        consumer --> db
     end
+
+    claude_api["Claude API"]
 
     subgraph llm_host["LLM 머신: 포트를 열지 않음"]
         worker["워커"]
@@ -54,6 +58,7 @@ flowchart LR
     caller -- "작업 등록, 스트림 수신, 결과 조회" --> api
     worker -- "작업 가져오기, 답 조각과 결과 전송" --> api
     admin -- "상태 확인, 작업 정리" --> ui
+    consumer -- "크레딧이 있는 동안" --> claude_api
 ```
 
 화살표는 연결을 거는 방향. LLM 머신 밖에서 안으로 들어가는 화살표 없음.
@@ -61,6 +66,7 @@ flowchart LR
 | 구성 요소 | 역할 |
 |---|---|
 | 서버 | 작업 저장, 워커에 작업 배정, 스트림 중계, 결과 반환. 큐는 SQLite 테이블 |
+| API 처리 | 서버 안에서 실행. API 키가 있으면 작업을 Claude API로 먼저 처리하고, 크레딧이 떨어지면 워커에 양보([4](#4-api-크레딧-우선-사용-선택)) |
 | 워커 | LLM 머신에서 실행. 서버에서 가져온 작업을 처리. 스트리밍과 비동기 작업을 하나씩 동시에 실행 |
 | 컨테이너 | `claude -p`를 실행하는 곳. 작업마다 새로 만들고 끝나면 삭제. LLM 머신의 폴더, 환경 변수, 계정 정보는 전달하지 않고 도구도 비활성화 |
 | 중계 | 작업 컨테이너가 밖으로 나가는 유일한 길. Claude API만 통과. 워커가 켜 있는 동안 하나 |
@@ -75,6 +81,7 @@ flowchart LR
 - Go 1.27
 - LLM 머신에 Docker Engine 28.0 이상. 확인한 환경은 macOS의 Docker Desktop
 - Claude 구독과 `claude setup-token`으로 발급한 토큰. 발급에는 Claude Code 필요
+- API 크레딧만 쓰는 구성이면 Docker, 토큰, 워커 불필요([4](#4-api-크레딧-우선-사용-선택))
 
 ```sh
 go build ./cmd/squidward
@@ -100,7 +107,7 @@ LLM 머신에서 실행. 먼저 Claude 토큰 발급. 브라우저에서 승인�
 claude setup-token
 ```
 
-이 토큰은 API 키가 아니라 Claude 구독의 인증 수단. 작업은 [구독 한도에서 차감](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)되며 API 요금은 없음. 추가 요금이 생기는 경우는 둘.
+이 토큰은 API 키가 아니라 Claude 구독의 인증 수단. 작업은 [구독 한도에서 차감](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)되며 API 요금은 없음. 워커에서 추가 요금이 생기는 경우는 둘.
 
 - 계정에서 [사용량 크레딧](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans)을 켜 둔 상태로 구독 한도를 넘긴 경우
 - 토큰 파일에 `ANTHROPIC_API_KEY`를 직접 적은 경우. LLM 머신의 환경 변수에 있는 API 키는 전달되지 않음
@@ -166,7 +173,7 @@ data: {"status":"succeeded","result":"Hello! How can I help you today?"}
 - `delta`를 이어 붙이면 `done`의 `result`와 같음
 - `reset`이 오면 앞에서 받은 조각을 버리기. 실패해 다시 실행한다는 뜻
 - `done` 없이 연결이 끊겨도 작업은 계속 진행. `GET /v1/jobs/<id>/stream`으로 처음부터 다시 받거나, 아래처럼 결과만 조회
-- 스트리밍 요청은 한 번에 하나씩 처리. 비동기 작업이 도는 중에도 바로 시작
+- 워커는 스트리밍 요청을 한 번에 하나씩 처리. 비동기 작업이 도는 중에도 바로 시작
 - `json_schema`를 쓰면 조각 없이 결과를 끝에 한 번에 전달
 - 앞단 프록시의 응답 버퍼링을 꺼야 실시간으로 도착. nginx는 서버가 보내는 헤더로 자동 해제
 
@@ -198,12 +205,51 @@ curl -s "http://127.0.0.1:8080/v1/jobs/<id>?wait=30" \
 
 대기 작업이 있는 호출자는 번갈아 배정. 한 프로그램이 작업을 많이 넣어도 다른 프로그램의 작업이 그 뒤에서 기다리지 않음. 같은 호출자 안에서는 등록 순서. 우선순위와 호출자별 한도는 없음.
 
+### 4. API 크레딧 우선 사용 (선택)
+
+Max, Ultra, Team 구독에 포함된 [월간 API 크레딧](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers)을 서버가 먼저 쓰고, 떨어지면 워커(구독 한도)로 넘기는 설정. 호출 프로그램은 바뀌는 것이 없음.
+
+1. claude.ai의 **Settings > Billing**(Team은 **Organization settings > Billing**)의 **API credits**에서 크레딧을 받을 Console 조직 연결
+2. 그 조직에서 API 키 발급
+3. 서버에 키를 지정하고 실행
+
+```sh
+export SQUIDWARD_ANTHROPIC_API_KEY=<API 키>
+./squidward server
+```
+
+**추가 요금이 없는 조건**: 그 조직에서 크레딧을 구매하지 않고 자동 충전(auto-reload)을 켜지 않아야 함. 구매한 크레딧이 있으면 포함 크레딧 다음에 [구매분이 쓰임](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers). 청구서 결제 조직은 초과분이 청구됨. squidward는 잔액을 알 수 없어 검사하지 못함. 크레딧은 이월되지 않음.
+
+전환 규칙:
+
+- 평소에는 API로 처리. 이때 워커는 작업을 받지 않고 대기
+- 크레딧 소진, `billing_error`, 지출 상한 응답을 받으면 그 작업을 시도 차감 없이 반납하고 워커로 전환
+- 10분마다(`--api-recheck`) 작업 하나로 API를 시험. 성공하면 복귀
+- 속도 제한, 과부하, 연결 오류는 전환하지 않고 재시도. 인증 실패와 잘못된 요청은 작업 실패
+- 서버를 다시 시작하면 API 처리부터
+
+조회 응답과 `done`의 `source`가 처리한 곳(`api` 또는 `local`). 현재 상태는 관리자 UI의 개요에 표시.
+
+- 키는 `SQUIDWARD_ANTHROPIC_API_KEY`만 읽음. `ANTHROPIC_API_KEY` 등 다른 환경 변수는 무시
+- 워커 없이 API만 쓰려면 `SQUIDWARD_WORKER_TOKEN` 생략. 이때 크레딧이 떨어지면 작업은 큐에서 대기하다 만료
+- 동시 처리는 스트리밍과 비동기 각각 8개(`--api-concurrency`)
+- 모델 `haiku`, `sonnet`, `opus`, `fable`은 `claude-haiku-5-5`, `claude-sonnet-5-6`, `claude-opus-5-6`, `claude-fable-5-2`. 그 밖의 이름은 API에 그대로 전달
+- `max_tokens`는 모델의 최대 출력(위 네 모델 128K, 그 밖 64K). 잘리거나 거절된 답은 작업 실패
+- `json_schema`는 [structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules)로 전달. `additionalProperties`가 없는 객체에는 `false`를 추가. 지원하지 않는 schema는 작업 실패. 두 경로 모두 `structured_output`이 결과 값이고 조각 없이 끝에 전달. `result`는 API에서는 `structured_output`과 같은 JSON 문자열, 워커에서는 `claude`가 낸 글
+- 워커의 `claude -p`와 effort, thinking 등의 기본값이 달라 같은 요청의 답이 다를 수 있음
+
 ### 전체 시나리오 확인
 
 실제 Claude 토큰을 쓰므로 구독 한도 사용. 토큰 파일은 `CLAUDE_CODE_OAUTH_TOKEN=...` 한 줄. 추가로 `curl`, `jq`, `sqlite3`, `lsof`, `openssl`, `shasum` 필요. macOS에서는 `launchd`에 임시 서비스를 등록했다가 해제.
 
 ```sh
 SQUIDWARD_POC_CLAUDE_ENV=<토큰 파일> scripts/poc.sh
+```
+
+가짜 Claude API로 API 처리, 워커 전환, 복귀를 확인하는 시험. 키와 과금 없음. `curl`, `jq`, `openssl` 필요.
+
+```sh
+scripts/api.sh
 ```
 
 Claude 토큰 없이 격리만 확인하는 시험. 가짜 API를 사용하며 Docker 필요.
@@ -230,7 +276,7 @@ SQUIDWARD_DOCKER_TEST=1 go test ./internal/claude
 
 서버의 임대 시간(`--lease`)은 워커의 하트비트 간격(`--heartbeat`)보다 길어야 함. 나머지 설정은 `server -h`, `worker run -h`로 확인.
 
-서버를 업그레이드하면 DB 스키마를 자동으로 이전. 대상은 버전 3(API 키를 도입한 버전)부터이며, 더 옛 파일이거나 새 버전이 만든 파일이면 이유를 출력하고 종료. 업그레이드 전 DB 파일 백업 권장. 세션 처리(`squidward mcp`)를 쓰던 버전에서 올리면 끝나지 않은 세션 작업은 실패로 끝나며, 서버를 올리기 전에 Claude Code의 `squidward` MCP 등록과 서브에이전트 파일 삭제 필요. 남아 있으면 옛 세션이 워커의 작업을 가져갈 수 있음.
+서버를 업그레이드하면 DB 스키마를 자동으로 이전. 이전한 파일은 옛 버전의 서버로 열 수 없음. 대상은 버전 3(API 키를 도입한 버전)부터이며, 더 옛 파일이거나 새 버전이 만든 파일이면 이유를 출력하고 종료. 업그레이드 전 DB 파일 백업 권장. 세션 처리(`squidward mcp`)를 쓰던 버전에서 올리면 끝나지 않은 세션 작업은 실패로 끝나며, 서버를 올리기 전에 Claude Code의 `squidward` MCP 등록과 서브에이전트 파일 삭제 필요. 남아 있으면 옛 세션이 워커의 작업을 가져갈 수 있음.
 
 ### 아직 없는 것
 
@@ -253,6 +299,7 @@ SQUIDWARD_DOCKER_TEST=1 go test ./internal/claude
 
 - **서버 앞단에 TLS 필수.** 서버는 평문 HTTP로 수신. 리버스 프록시 없이 외부에 열면 토큰과 프롬프트가 그대로 노출.
 - **관리자 웹 UI 포트의 인터넷 공개 금지.** 보관 중인 모든 프롬프트와 결과가 보이는 화면. 원격 접속은 SSH 포트 포워딩이나 VPN 사용.
+- **API 처리를 켜면 프롬프트가 서버에서 Anthropic API로 전송.** Anthropic 키는 서버에만 두고 로그와 화면에 남기지 않음.
 - **프롬프트와 결과는 서버 디스크에 평문 저장.** 기본 보관 기간은 완료 후 7일.
 - **`claude`는 LLM 머신의 파일과 계정 정보에 접근 불가.** 작업마다 새 컨테이너에서 실행하고 폴더를 연결하지 않음. 그 머신의 다른 서비스와 인터넷에도 접속 불가, 나가는 곳은 Claude API뿐. 컨테이너에 있는 비밀은 Claude 토큰뿐이며, 도구와 파일 읽기를 꺼서 보호.
 - **요청에 담은 내용은 모두 LLM에 전달.** 맥락으로 넣을 문서의 선별은 호출 프로그램의 몫.
@@ -260,7 +307,7 @@ SQUIDWARD_DOCKER_TEST=1 go test ./internal/claude
 
 ### 동작
 
-- **응답 시간 보장 없음.** 스트리밍도 LLM 머신이 깨어 있을 때만 시작. 기본 24시간 안에 실행되지 못한 작업은 만료.
+- **응답 시간 보장 없음.** 로컬 처리 중에는 스트리밍도 LLM 머신이 깨어 있을 때만 시작. 기본 24시간 안에 실행되지 못한 작업은 만료.
 - **같은 프롬프트의 중복 실행 가능.** 실행 중에 머신이 멈추면 재시도.
 - **평소에 쓰는 Claude 한도를 공유.** 작업이 몰리면 직접 쓰는 Claude Code도 한도에 걸릴 가능성.
 - **OpenAI·Anthropic API와 호환되지 않음.** `temperature`, `max_tokens`, 도구 사용 미지원. 스트리밍의 이벤트 형식도 다름.
