@@ -239,7 +239,7 @@ func restart(l *live) {
 func delta(text string) string { return fmt.Sprintf(`delta {"text":%q}`, text) }
 
 func done(result string) string {
-	return fmt.Sprintf(`done {"status":"succeeded","result":%q}`, result)
+	return fmt.Sprintf(`done {"status":"succeeded","result":%q,"source":"local"}`, result)
 }
 
 const reset = "reset {}"
@@ -306,7 +306,7 @@ func TestStream(t *testing.T) {
 		}},
 		{"실패한 작업은 done 에 이유", []act{
 			post("a", ""), claimStream, report(0, api.Outcome{Kind: api.TaskError, Reason: "why"}, 204),
-			see("a", `done {"status":"failed","reason":"why"}`), ended("a"),
+			see("a", `done {"status":"failed","reason":"why","source":"local"}`), ended("a"),
 		}},
 		{"stream 없이 등록한 작업의 스트림", []act{
 			register(api.JobRequest{Model: "m", Prompt: "p"}), follow("a"), claimKind(""),
@@ -319,7 +319,7 @@ func TestStream(t *testing.T) {
 		{"structured_output 은 done 에 한 줄로", []act{
 			post("a", ""), claimStream,
 			report(0, api.Outcome{Kind: api.Success, StructuredOutput: json.RawMessage("{\n \"a\": 1\n}")}, 204),
-			see("a", `done {"status":"succeeded","result":"","structured_output":{"a":1}}`),
+			see("a", `done {"status":"succeeded","result":"","structured_output":{"a":1},"source":"local"}`),
 		}},
 		{"같은 멱등 키의 재전송은 같은 작업의 스트림", []act{
 			post("a", "k"), claimStream, send(0, 0, "ab", 200, 2), post("b", "k"),

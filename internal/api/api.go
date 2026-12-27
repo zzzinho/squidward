@@ -31,11 +31,21 @@ const (
 	Failed    Status = "failed"
 )
 
+// Source 는 작업을 처리한 곳.
+type Source string
+
+const (
+	SourceAPI   Source = "api"
+	SourceLocal Source = "local"
+)
+
 type Job struct {
 	Status           Status          `json:"status"`
 	Result           *string         `json:"result,omitempty"`
 	StructuredOutput json.RawMessage `json:"structured_output,omitempty"`
 	Reason           string          `json:"reason,omitempty"`
+	// Source 는 끝난 작업에만. 시도 없이 끝난 작업(취소, 만료)은 빈 값.
+	Source Source `json:"source,omitempty"`
 }
 
 type Claim struct {

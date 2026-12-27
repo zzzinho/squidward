@@ -50,12 +50,12 @@ type State struct {
 }
 
 // schemaVersion 은 PRAGMA user_version 값. migrationFrom 부터 차례로 이전하고 그 밖의 버전의 파일은 거절.
-const schemaVersion = migrationFrom + 2
+const schemaVersion = migrationFrom + 3
 
 const migrationFrom = 3
 
 // migrations 는 migrationFrom 부터 버전을 하나씩 올리는 이전. 결과 스키마는 새로 만든 것과 같아야 함.
-var migrations = [schemaVersion - migrationFrom]func(tx *sql.Tx, now time.Time) error{migrateV3, migrateV4}
+var migrations = [schemaVersion - migrationFrom]func(tx *sql.Tx, now time.Time) error{migrateV3, migrateV4, migrateV5}
 
 func migrateV3(tx *sql.Tx, _ time.Time) error {
 	_, err := tx.Exec(`
@@ -106,6 +106,12 @@ func migrateV4(tx *sql.Tx, now time.Time) error {
 		return err
 	}
 	return rehash(tx)
+}
+
+// migrateV5 는 시도에 처리한 곳을 추가. 옛 시도는 모두 워커가 실행.
+func migrateV5(tx *sql.Tx, _ time.Time) error {
+	_, err := tx.Exec(`ALTER TABLE attempts ADD COLUMN source TEXT NOT NULL DEFAULT 'local'`)
+	return err
 }
 
 // rehash 는 저장한 요청에서 request_hash 를 다시 계산. 업그레이드 뒤의 같은 멱등 키 재전송이 충돌이 되지 않기 위함.
@@ -193,7 +199,8 @@ CREATE TABLE attempts (
 	kind          TEXT NOT NULL DEFAULT '',
 	reason        TEXT NOT NULL DEFAULT '',
 	input_tokens  INTEGER NOT NULL DEFAULT 0,
-	output_tokens INTEGER NOT NULL DEFAULT 0
+	output_tokens INTEGER NOT NULL DEFAULT 0,
+	source        TEXT NOT NULL DEFAULT 'local'
 );
 CREATE INDEX attempts_job ON attempts (job_id);
 CREATE TABLE workers (
@@ -366,8 +373,12 @@ func (s *Store) Get(ctx context.Context, caller api.Caller, id string) (api.Job,
 	err := s.tx(ctx, func(tx *sql.Tx, _ time.Time) error {
 		var result sql.NullString
 		var structured []byte
-		err := tx.QueryRowContext(ctx, `SELECT status, result, structured_output, reason FROM jobs WHERE id = ? AND caller = ?`, id, caller).
-			Scan(&job.Status, &result, &structured, &job.Reason)
+		// 작업을 끝낸 시도만 끝난 시각이 작업과 같음. 반납한 작업과 시도 없이 끝난 작업은 해당 없음.
+		err := tx.QueryRowContext(ctx, `
+			SELECT status, result, structured_output, reason,
+				COALESCE((SELECT source FROM attempts WHERE job_id = jobs.id AND ended_at = jobs.finished_at), '')
+			FROM jobs WHERE id = ? AND caller = ?`, id, caller).
+			Scan(&job.Status, &result, &structured, &job.Reason, &job.Source)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -408,6 +419,18 @@ var nextJobRows = map[bool]string{
 // Claim 은 queued 작업 중 stream 이 같은 것 하나를 임대. 없으면 nil.
 // 호출자를 번갈아 배정. 마지막 배정이 가장 오래된 호출자(없으면 먼저)의 등록 순서상 첫 작업. 차례는 stream 별.
 func (s *Store) Claim(ctx context.Context, stream bool, workerID string) (*api.Claim, State, error) {
+	return s.claim(ctx, stream, workerID, api.SourceLocal)
+}
+
+// ClaimAPI 는 서버가 API 로 처리할 작업의 Claim. 차례와 임대는 워커와 같음.
+func (s *Store) ClaimAPI(ctx context.Context, stream bool) (*api.Claim, State, error) {
+	return s.claim(ctx, stream, "", api.SourceAPI)
+}
+
+// LeaseDuration 은 임대를 연장해야 하는 주기의 기준.
+func (s *Store) LeaseDuration() time.Duration { return s.opts.Lease }
+
+func (s *Store) claim(ctx context.Context, stream bool, workerID string, source api.Source) (*api.Claim, State, error) {
 	var claim *api.Claim
 	var state State
 	err := s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
@@ -435,9 +458,9 @@ func (s *Store) Claim(ctx context.Context, stream bool, workerID string) (*api.C
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO attempts (job_id, worker_name, started_at)
-			VALUES (?, COALESCE((SELECT name FROM workers WHERE id = ?), ''), ?)`,
-			c.ID, workerID, now.UnixNano()); err != nil {
+			INSERT INTO attempts (job_id, worker_name, started_at, source)
+			VALUES (?, COALESCE((SELECT name FROM workers WHERE id = ?), ''), ?, ?)`,
+			c.ID, workerID, now.UnixNano(), source); err != nil {
 			return err
 		}
 		c.Request.JSONSchema = jsonSchema
