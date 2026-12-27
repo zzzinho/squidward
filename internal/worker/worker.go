@@ -378,18 +378,35 @@ func (w *Worker) handle(ctx context.Context, claim *api.Claim) llm.Result {
 	defer stopReport()
 	go w.heartbeat(reportCtx, claim, cancelRun)
 
+	var chunk func(string)
+	var firstChunk time.Duration
+	stopRelay := func() {}
+	if claim.Request.Stream {
+		add, stop := w.startRelay(reportCtx, claim, cancelRun, w.log.With("job", claim.ID))
+		stopRelay = stop
+		chunk = func(text string) {
+			if firstChunk == 0 {
+				firstChunk = time.Since(start)
+			}
+			add(text)
+		}
+	}
 	timeoutCtx, cancelTimeout := context.WithTimeout(runCtx, w.cfg.Timeout)
-	result := w.runner.Run(timeoutCtx, claim.Request, nil)
+	result := w.runner.Run(timeoutCtx, claim.Request, chunk)
 	cancelTimeout()
 	// 다른 통로가 새 작업을 가져가지 않도록 보고 전에 휴식 시작.
 	if result.Verdict == llm.RateLimited {
 		w.log.Warn("rate limited, resting", "for", w.cfg.RateLimitRest)
 		w.update(func() { w.limit = rest{time.Now().Add(w.cfg.RateLimitRest), result.Reason} })
 	}
+	stopRelay()
 
 	log := w.log.With("job", claim.ID, "caller", claim.Caller, "model", claim.Request.Model, "verdict", result.Verdict,
 		"duration", time.Since(start).Round(time.Millisecond),
 		"input_tokens", result.InputTokens, "output_tokens", result.OutputTokens)
+	if firstChunk > 0 {
+		log = log.With("first_chunk", firstChunk.Round(time.Millisecond))
+	}
 	if errors.Is(context.Cause(runCtx), workerapi.ErrLeaseLost) {
 		log.Warn("lease lost, result discarded")
 		return result
