@@ -16,30 +16,32 @@ import (
 	"github.com/zzzinho/squidward/internal/worker"
 )
 
-const fakeClaude = `#!/bin/sh
+// fakeDocker 는 컨테이너를 만들지 않고 claude 의 출력을 내는 docker.
+const fakeDocker = `#!/bin/sh
 case "$1" in
---version) echo "9.9 (fake)" ;;
-auth) echo '{"email":"someone@example.com"}' ;;
-*) cat >/dev/null; echo '{"type":"result","is_error":false,"result":"RESULT-TEXT"}' ;;
+version) echo 29.9 ;;
+image) echo abc123 ;;
+ps) : ;;
+run) cat >/dev/null; echo '{"type":"result","is_error":false,"result":"RESULT-TEXT"}' ;;
 esac
 `
 
-// 실제 워커를 가짜 claude 로 돌려 종료 방식과 남는 파일을 확인.
+// 실제 워커를 가짜 docker 로 돌려 종료 방식과 남는 파일을 확인.
 func TestRunCommand(t *testing.T) {
 	tests := []struct {
 		name    string
 		args    []string
 		token   string
-		claude  bool
+		docker  bool
 		wantErr bool
 		cause   worker.Cause
 		job     api.Status
 	}{
-		{name: "작업을 처리하고 종료 신호에 정상 종료", token: testToken, claude: true, cause: worker.CauseShutdown, job: api.Succeeded},
-		{name: "터미널에서 토큰 거절은 오류", token: "bad-token", claude: true, wantErr: true, cause: worker.CauseToken, job: api.Queued},
-		{name: "서비스에서 토큰 거절은 exit 0", args: []string{"--service"}, token: "bad-token", claude: true, cause: worker.CauseToken, job: api.Queued},
-		{name: "터미널에서 claude 없음은 오류", token: testToken, wantErr: true, cause: worker.CauseRunner, job: api.Queued},
-		{name: "서비스에서 claude 없음은 exit 0", args: []string{"--service"}, token: testToken, cause: worker.CauseRunner, job: api.Queued},
+		{name: "작업을 처리하고 종료 신호에 정상 종료", token: testToken, docker: true, cause: worker.CauseShutdown, job: api.Succeeded},
+		{name: "터미널에서 토큰 거절은 오류", token: "bad-token", docker: true, wantErr: true, cause: worker.CauseToken, job: api.Queued},
+		{name: "서비스에서 토큰 거절은 exit 0", args: []string{"--service"}, token: "bad-token", docker: true, cause: worker.CauseToken, job: api.Queued},
+		{name: "터미널에서 docker 없음은 오류", token: testToken, wantErr: true, cause: worker.CauseRunner, job: api.Queued},
+		{name: "서비스에서 docker 없음은 exit 0", args: []string{"--service"}, token: testToken, cause: worker.CauseRunner, job: api.Queued},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -60,9 +62,9 @@ func TestRunCommand(t *testing.T) {
 			}
 
 			w := newWorld(t)
-			bin := filepath.Join(t.TempDir(), "claude")
-			if tt.claude {
-				if err := os.WriteFile(bin, []byte(fakeClaude), 0o700); err != nil {
+			bin := filepath.Join(t.TempDir(), "docker")
+			if tt.docker {
+				if err := os.WriteFile(bin, []byte(fakeDocker), 0o700); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -80,7 +82,7 @@ func TestRunCommand(t *testing.T) {
 					time.Sleep(20 * time.Millisecond)
 				}
 			}()
-			err = w.cli.Command(ctx, append([]string{"run", "--claude", bin}, tt.args...))
+			err = w.cli.Command(ctx, append([]string{"run", "--docker", bin}, tt.args...))
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("run = %v", err)
 			}
@@ -97,7 +99,7 @@ func TestRunCommand(t *testing.T) {
 			}
 			for _, path := range []string{w.cli.Paths.State(), w.cli.Paths.Log()} {
 				b, _ := os.ReadFile(path)
-				for _, secret := range []string{testToken, "bad-token", "PROMPT-TEXT", "RESULT-TEXT", "someone@example.com"} {
+				for _, secret := range []string{testToken, "bad-token", "PROMPT-TEXT", "RESULT-TEXT", claudeToken} {
 					if strings.Contains(string(b), secret) {
 						t.Errorf("%s 에 %q:\n%s", filepath.Base(path), secret, b)
 					}

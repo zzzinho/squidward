@@ -18,7 +18,7 @@ import (
 
 type runOptions struct {
 	config worker.Config
-	claude string
+	docker string
 	// service 는 서비스 관리자 아래의 실행. 로그는 파일로, 사람이 필요한 정지는 exit 0.
 	service bool
 }
@@ -30,7 +30,7 @@ func runFlags(fs *flag.FlagSet) *runOptions {
 	fs.DurationVar(&o.config.Heartbeat, "heartbeat", 30*time.Second, "heartbeat interval, shorter than the server lease")
 	fs.DurationVar(&o.config.Timeout, "timeout", 10*time.Minute, "maximum run time of one job")
 	fs.DurationVar(&o.config.RateLimitRest, "rate-limit-rest", 5*time.Minute, "rest after a rate limit")
-	fs.StringVar(&o.claude, "claude", "claude", "claude executable")
+	fs.StringVar(&o.docker, "docker", "docker", "docker executable")
 	fs.BoolVar(&o.service, "service", false, "run under the service manager (used by start)")
 	return &o
 }
@@ -70,7 +70,12 @@ func (c *CLI) run(ctx context.Context, o runOptions) error {
 		log.Warn("another worker is running, status shows only that one")
 	}
 
-	err = c.work(ctx, o, log, &state, save)
+	runner := &claude.Runner{EnvFile: c.Paths.ClaudeEnv(), Install: c.Paths.Install(), Sweep: release != nil, Progress: out}
+	// 두 번째 워커의 컨테이너는 첫 워커의 정리 대상에서 제외.
+	if release == nil {
+		runner.Install += ".extra"
+	}
+	err = c.work(ctx, o, runner, log, &state, save)
 	if !o.service {
 		return err
 	}
@@ -81,7 +86,7 @@ func (c *CLI) run(ctx context.Context, o runOptions) error {
 	return nil
 }
 
-func (c *CLI) work(ctx context.Context, o runOptions, log *slog.Logger, state *State, save func()) error {
+func (c *CLI) work(ctx context.Context, o runOptions, runner *claude.Runner, log *slog.Logger, state *State, save func()) error {
 	// fail 은 워커를 만들기 전의 실패를 상태 파일에 남김.
 	fail := func(cause worker.Cause, err error) error {
 		state.State, state.Cause, state.Reason = api.Stopped, cause, err.Error()
@@ -106,16 +111,16 @@ func (c *CLI) work(ctx context.Context, o runOptions, log *slog.Logger, state *S
 	if cfg.Token == "" {
 		return fail(worker.CauseToken, fmt.Errorf("%s 설정 또는 `squidward worker setup` 필요", tokenEnv))
 	}
-	path, err := c.LookPath(o.claude)
+	path, err := c.LookPath(o.docker)
 	if err != nil {
-		return fail(worker.CauseRunner, errors.New("claude 실행 파일 없음: "+err.Error()))
+		return fail(worker.CauseRunner, errors.New("docker 실행 파일 없음: "+err.Error()))
 	}
-	state.Claude = path
+	state.Docker, runner.Docker = path, path
 	cfg.Observe = func(s worker.Snapshot) {
 		state.Snapshot = s
 		save()
 	}
-	w, err := worker.New(cfg, claude.Runner{Path: path}, log)
+	w, err := worker.New(cfg, runner, log)
 	if err != nil {
 		return fail("", err)
 	}

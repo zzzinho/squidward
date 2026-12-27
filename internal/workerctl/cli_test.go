@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,12 +12,15 @@ import (
 	"time"
 
 	"github.com/zzzinho/squidward/internal/api"
-	"github.com/zzzinho/squidward/internal/llm"
+	"github.com/zzzinho/squidward/internal/claude"
 	"github.com/zzzinho/squidward/internal/service"
 	"github.com/zzzinho/squidward/internal/worker"
 )
 
-const testToken = "tok-4f1d9c-secret"
+const (
+	testToken   = "tok-4f1d9c-secret"
+	claudeToken = "sk-ant-oat01-7c2e-secret"
+)
 
 // world 는 CLI 바깥의 가짜. 서비스 Install 은 워커가 뜬 것처럼 lock 과 상태 파일을 남김.
 type world struct {
@@ -31,8 +35,11 @@ type world struct {
 	// starts 는 Install 뒤 새 워커가 남기는 상태를 고침.
 	starts func(*State)
 
-	claudeMissing bool
-	loggedOut     bool
+	dockerMissing bool
+	daemonDown    bool
+	imageMissing  bool
+	buildErr      error
+	builds        int
 	pingErr       error
 	pinged        []string
 	exeID         string
@@ -45,13 +52,13 @@ func newWorld(t *testing.T) *world {
 	w.cli = &CLI{
 		Paths:   Paths{Home: dir, Dir: dir, Plist: filepath.Join(dir, "a.plist"), Label: "test"},
 		Service: w,
-		Claude:  func(string) Claude { return w },
+		Sandbox: func(string, io.Writer) Sandbox { return w },
 		LookPath: func(name string) (string, error) {
-			if w.claudeMissing {
+			if w.dockerMissing {
 				return "", errors.New("not found")
 			}
-			if name == "claude" {
-				return "/opt/bin/claude", nil
+			if name == "docker" {
+				return "/opt/bin/docker", nil
 			}
 			return name, nil
 		},
@@ -65,6 +72,7 @@ func newWorld(t *testing.T) *world {
 		StartWait:  200 * time.Millisecond,
 	}
 	t.Cleanup(w.die)
+	w.tokenFile(string(claude.SetToken(nil, claudeToken, time.Now())))
 	return w
 }
 
@@ -91,11 +99,35 @@ func (w *world) Uninstall(context.Context) error {
 	return nil
 }
 
-func (w *world) LoggedIn(context.Context) (bool, error) { return !w.loggedOut, nil }
-func (w *world) Describe(context.Context) llm.Info      { return llm.Info{Version: "fake 1"} }
+func (w *world) Daemon(context.Context) (string, error) {
+	if w.daemonDown {
+		return "", claude.ErrNoDaemon
+	}
+	return "29.9", nil
+}
+
+func (w *world) HasImage(context.Context) (bool, error) { return !w.imageMissing, nil }
+
+func (w *world) Build(context.Context) error {
+	w.builds++
+	return w.buildErr
+}
+
+// tokenFile 은 claude.env 의 내용. 빈 문자열은 파일 없음.
+func (w *world) tokenFile(content string) {
+	w.t.Helper()
+	path := w.cli.Paths.ClaudeEnv()
+	err := os.Remove(path)
+	if content != "" {
+		err = os.WriteFile(path, []byte(content), 0o600)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		w.t.Fatal(err)
+	}
+}
 
 func (w *world) running(cfg Config) State {
-	return State{PID: 42, StartedAt: time.Now(), Service: true, Server: cfg.Server, Claude: "/opt/bin/claude",
+	return State{PID: 42, StartedAt: time.Now(), Service: true, Server: cfg.Server, Docker: "/opt/bin/docker",
 		Executable: w.exeID, ConfigRevision: cfg.Revision,
 		Snapshot: worker.Snapshot{State: api.Idle, Connected: true}}
 }
@@ -169,6 +201,9 @@ func TestSetup(t *testing.T) {
 		ping  error
 		want  Config
 		says  []string
+		// oldEnv 와 env 파일의 기대 줄.
+		oldEnv  string
+		wantEnv []string
 	}{
 		{name: "stdin 의 주소, 토큰, 이름을 저장",
 			stdin: "https://sq.example.com/\n" + testToken + "\nbox\n", want: saved},
@@ -183,6 +218,17 @@ func TestSetup(t *testing.T) {
 			stdin: saved.Server + "\n" + testToken + "\nbox\n", says: []string{"저장하지 않음"}},
 		{name: "주소 자리에 넣은 토큰은 오류에 되비추지 않음", stdin: testToken + "\n", says: []string{"주소 형식 오류"}},
 		{name: "토큰이 없으면 거절", stdin: "\n\n\n", says: []string{"워커 토큰 필요"}},
+		{name: "Claude 토큰을 운영자의 줄은 두고 저장", old: &saved, oldEnv: "HTTPS_PROXY=http://p\nCLAUDE_CODE_OAUTH_TOKEN=old\n",
+			stdin: "\n\n\n" + claudeToken + "\n", want: saved,
+			wantEnv: []string{"HTTPS_PROXY=http://p\n", "CLAUDE_CODE_OAUTH_TOKEN=" + claudeToken + "\n", "# squidward:saved="}},
+		{name: "빈 입력은 저장된 Claude 토큰 유지", old: &saved, oldEnv: "CLAUDE_CODE_OAUTH_TOKEN=old\n",
+			stdin: "\n\n\n\n", want: saved, wantEnv: []string{"CLAUDE_CODE_OAUTH_TOKEN=old\n"}, says: []string{"Claude 토큰 [저장됨]"}},
+		{name: "Claude 토큰이 없어도 저장하되 알림", old: &saved, stdin: "\n\n\n\n", want: saved, says: []string{"주의: Claude 토큰 없음"}},
+		{name: "API 키가 있으면 토큰보다 먼저 쓰임을 알림", old: &saved, oldEnv: "ANTHROPIC_API_KEY=k\n",
+			stdin: "\n\n\n" + claudeToken + "\n", want: saved, wantEnv: []string{"ANTHROPIC_API_KEY=k\n"}, says: []string{"먼저 쓰임"}},
+		{name: "제어 문자가 든 Claude 토큰은 아무것도 저장하지 않음", stdin: saved.Server + "\n" + testToken + "\nbox\nsk\x1b[Ax\n", says: []string{"제어 문자"}},
+		{name: "워커 토큰이 거절되면 Claude 토큰도 저장하지 않음", old: &saved, ping: errTokenRejected,
+			stdin: "\n\n\n" + claudeToken + "\n", want: saved, says: []string{"저장하지 않음"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -194,6 +240,7 @@ func TestSetup(t *testing.T) {
 				w.env[k] = v
 			}
 			w.pingErr = tt.ping
+			w.tokenFile(tt.oldEnv)
 			w.stdin(tt.stdin)
 			text, _ := w.command(append([]string{"setup"}, tt.args...)...)
 			got, err := loadConfig(w.cli.Paths)
@@ -209,8 +256,20 @@ func TestSetup(t *testing.T) {
 					t.Errorf("출력에 %q 없음:\n%s", s, text)
 				}
 			}
-			if strings.Contains(text, testToken) {
+			if strings.Contains(text, testToken) || strings.Contains(text, claudeToken) {
 				t.Errorf("출력에 토큰:\n%s", text)
+			}
+			env, _ := os.ReadFile(w.cli.Paths.ClaudeEnv())
+			if tt.wantEnv == nil && string(env) != tt.oldEnv {
+				t.Errorf("claude.env 변경: %q", env)
+			}
+			for _, s := range tt.wantEnv {
+				if !strings.Contains(string(env), s) {
+					t.Errorf("claude.env 에 %q 없음: %q", s, env)
+				}
+			}
+			if st, err := os.Stat(w.cli.Paths.ClaudeEnv()); err == nil && st.Mode().Perm() != 0o600 {
+				t.Errorf("claude.env mode = %v", st.Mode().Perm())
 			}
 		})
 	}
@@ -236,9 +295,14 @@ func TestStartPreflight(t *testing.T) {
 		says  []string
 		pings int
 	}{
-		{"설정이 없으면 setup 안내", func(w *world) { w.claudeMissing = true }, []string{"저장된 설정 없음", "squidward worker setup"}, 0},
-		{"claude 가 없으면 설치 안내", func(w *world) { w.save(saved); w.claudeMissing, w.loggedOut = true, true }, []string{"claude 실행 파일 없음", "--claude"}, 0},
-		{"로그아웃이면 로그인 안내", func(w *world) { w.save(saved); w.loggedOut, w.pingErr = true, errTokenRejected }, []string{"claude 로그아웃 상태", "claude auth login"}, 0},
+		{"설정이 없으면 setup 안내", func(w *world) { w.dockerMissing = true }, []string{"저장된 설정 없음", "squidward worker setup"}, 0},
+		{"docker 가 없으면 설치 안내", func(w *world) { w.save(saved); w.dockerMissing, w.daemonDown = true, true }, []string{"docker 실행 파일 없음", "--docker"}, 0},
+		{"Docker 가 꺼져 있으면 실행 안내", func(w *world) { w.save(saved); w.daemonDown = true; w.tokenFile("") }, []string{"Docker 에 접속할 수 없음", "Docker 실행 뒤"}, 0},
+		{"Claude 토큰이 없으면 발급 안내", func(w *world) { w.save(saved); w.tokenFile(""); w.imageMissing = true }, []string{"Claude 토큰 없음", "claude setup-token", "squidward worker setup"}, 0},
+		{"이미지 빌드에 실패하면 시작하지 않음", func(w *world) {
+			w.save(saved)
+			w.imageMissing, w.buildErr, w.pingErr = true, errors.New("빌드 실패"), errTokenRejected
+		}, []string{"빌드 실패", "squidward worker start"}, 0},
 		{"서버에 접속할 수 없으면 서버 확인 안내", func(w *world) { w.save(saved); w.pingErr = errors.New("서버 접속 불가: refused") }, []string{"서버 접속 불가", "실행 확인"}, 1},
 		{"토큰이 거절되면 setup 안내", func(w *world) { w.save(saved); w.pingErr = errTokenRejected }, []string{"토큰을 거절", "squidward worker setup"}, 1},
 		{"환경 변수의 토큰은 백그라운드 점검에 쓰지 않음", func(w *world) { w.env[tokenEnv], w.env[serverEnv] = testToken, saved.Server }, []string{"저장된 설정 없음"}, 0},
@@ -271,7 +335,7 @@ func TestStartRegistersWithoutSecrets(t *testing.T) {
 		t.Errorf("crash log = %v, %v", st, err)
 	}
 	spec := w.installed[0]
-	want := []string{"/opt/bin/squidward", "worker", "run", "--service", "--claude=/opt/bin/claude"}
+	want := []string{"/opt/bin/squidward", "worker", "run", "--service", "--docker=/opt/bin/docker"}
 	if strings.Join(spec.Args, " ") != strings.Join(want, " ") || spec.Env["PATH"] != "/usr/bin:/bin" || spec.Env[homeEnv] != w.cli.Paths.Home {
 		t.Errorf("spec = %+v", spec)
 	}
@@ -292,7 +356,9 @@ func TestStartAgain(t *testing.T) {
 		{"같은 값으로 다시 setup 해도 그대로 둠", func(w *world) { w.save(saved) }, 0, "이미 실행 중"},
 		{"설정이 바뀌면 다시 시작", func(w *world) { w.save(Config{Server: saved.Server, Token: "new", Name: "box"}) }, 1, "다시 시작"},
 		{"squidward 가 바뀌면 다시 시작", func(w *world) { w.exeID = "v2" }, 1, "다시 시작"},
-		{"점검에 실패하면 실행 중인 워커를 내리지 않음", func(w *world) { w.exeID, w.loggedOut = "v2", true }, 0, "claude auth login"},
+		{"점검에 실패하면 실행 중인 워커를 내리지 않음", func(w *world) { w.exeID, w.daemonDown = "v2", true }, 0, "Docker 실행"},
+		{"Claude 토큰 교체는 다시 시작하지 않음", func(w *world) { w.tokenFile("CLAUDE_CODE_OAUTH_TOKEN=new\n") }, 0, "이미 실행 중"},
+		{"Docker 가 꺼져도 실행 중인 워커는 그대로 둠", func(w *world) { w.daemonDown = true }, 0, "이미 실행 중"},
 		{"죽은 워커는 다시 시작", func(w *world) { w.die(); w.info.PID = 0 }, 1, "워커 시작"},
 	}
 	for _, tt := range tests {
@@ -395,13 +461,19 @@ func TestStatusCommand(t *testing.T) {
 			s := w.running(w.save(saved))
 			s.State, s.JobID, s.JobStarted = api.Busy, "JOB1", time.Now().Add(-time.Minute)
 			w.live(s)
-		}, true, []string{"일할 수 있음: 작업 실행 중", "JOB1 (1m0s 경과)", "접속 가능", "claude fake 1", "worker.log"}},
+		}, true, []string{"일할 수 있음: 작업 실행 중", "JOB1 (1m0s 경과)", "접속 가능 (29.9), 이미지 있음", "예상 만료", "claude " + claude.Version, "worker.log"}},
 		{"작업 두 개를 함께 표시", func(w *world) {
 			s := w.running(w.save(saved))
 			s.State, s.JobID, s.JobStarted = api.Busy, "JOB1", time.Now().Add(-time.Minute)
 			s.StreamJobID, s.StreamJobStarted = "JOB2", time.Now().Add(-2*time.Second)
 			w.live(s)
 		}, true, []string{"JOB1 (1m0s 경과)", "JOB2 (스트리밍, 2s 경과)"}},
+		{"Docker 를 기다리는 워커는 이유를 표시", func(w *world) {
+			s := w.running(w.save(saved))
+			s.State, s.Cause, s.Reason = api.Blocked, worker.CauseNotReady, claude.ErrNoDaemon.Error()
+			w.live(s)
+			w.daemonDown = true
+		}, false, []string{"일할 수 없음: Docker 에 접속할 수 없음", "환경 대기", "접속 불가", "Docker 실행"}},
 		{"실행 중으로 남은 상태 파일만 있으면 살아 있다고 하지 않음", func(w *world) {
 			w.live(w.running(w.save(saved)))
 			w.die()
@@ -413,7 +485,7 @@ func TestStatusCommand(t *testing.T) {
 			w := newWorld(t)
 			tt.setup(w)
 			text, err := w.command("status")
-			if (err == nil) != tt.ok || strings.Contains(text, testToken) {
+			if (err == nil) != tt.ok || strings.Contains(text, testToken) || strings.Contains(text, claudeToken) {
 				t.Fatalf("status = %v\n%s", err, text)
 			}
 			for _, s := range tt.says {
@@ -431,7 +503,7 @@ func TestResolvePaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{p.Config(), p.State(), p.Lock(), p.Log(), p.CrashLog(), p.Plist} {
+	for _, path := range []string{p.Config(), p.State(), p.Lock(), p.Log(), p.CrashLog(), p.ClaudeEnv(), p.Plist} {
 		if filepath.Dir(path) != home {
 			t.Errorf("SQUIDWARD_HOME 밖의 파일: %s", path)
 		}
@@ -440,7 +512,19 @@ func TestResolvePaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if def.Install() == p.Install() {
+		t.Error("설치마다 다른 label 값이어야 함")
+	}
 	if def.Label != serviceName || p.Label == def.Label || !strings.HasPrefix(p.Label, serviceName+".") {
 		t.Errorf("label = %q, %q", p.Label, def.Label)
+	}
+}
+
+func TestServiceEnvKeepsDockerTarget(t *testing.T) {
+	w := newWorld(t)
+	w.env["DOCKER_HOST"], w.env["DOCKER_CONTEXT"], w.env["SSH_AUTH_SOCK"] = "unix:///d.sock", "colima", "/agent"
+	env := w.cli.serviceEnv()
+	if env["DOCKER_HOST"] != "unix:///d.sock" || env["DOCKER_CONTEXT"] != "colima" || env["SSH_AUTH_SOCK"] != "" {
+		t.Errorf("env = %v", env)
 	}
 }

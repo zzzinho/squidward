@@ -4,17 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/zzzinho/squidward/internal/api"
+	"github.com/zzzinho/squidward/internal/claude"
 	"github.com/zzzinho/squidward/internal/service"
 	"github.com/zzzinho/squidward/internal/worker"
 )
 
-// expiryWarning 은 로그인 만료를 미리 알리는 기간.
+// expiryWarning 은 토큰의 예상 만료를 미리 알리는 기간.
 const expiryWarning = 7 * 24 * time.Hour
 
 // facts 는 상태 판정의 재료.
@@ -29,12 +31,15 @@ type facts struct {
 	// ping 은 지금 이 명령에서 확인한 결과.
 	ping   error
 	pinged bool
-	// claude 확인. claudeFound 가 거짓이면 나머지는 빈 값.
-	claudeFound  bool
-	loggedIn     bool
-	loginErr     error
-	loginExpires time.Time
+	// Docker 확인. dockerFound 가 거짓이거나 dockerErr 가 있으면 image 는 모름.
+	dockerFound bool
+	dockerErr   error
+	image       bool
+	token       claude.Token
+	tokenErr    error
 }
+
+var tokenFixes = []string{"claude setup-token", "squidward worker setup"}
 
 type report struct {
 	ok       bool
@@ -47,13 +52,13 @@ type report struct {
 // problem 은 일할 수 없는 이유 하나와 사람이 먼저 할 일.
 type problem struct {
 	reason string
-	fix    string
+	fixes  []string
 	// restart 는 해결 뒤 워커를 다시 시작해야 하는 문제.
 	restart bool
 }
 
 // evaluate 는 첫 줄의 "지금 일할 수 있는가" 를 결정. 첫 이유는 워커가 죽었으면 워커,
-// 살아 있으면 claude 와 서버 쪽.
+// 살아 있으면 Docker, 토큰, 서버 쪽.
 func evaluate(f facts) report {
 	restart := "squidward worker start"
 	if f.service == nil {
@@ -62,7 +67,7 @@ func evaluate(f facts) report {
 	var problems []problem
 	switch {
 	case !f.alive && (f.config.Server == "" || f.config.Token == ""):
-		problems = []problem{{reason: "저장된 설정 없음", fix: "squidward worker setup", restart: true}}
+		problems = []problem{{reason: "저장된 설정 없음", fixes: []string{"squidward worker setup"}, restart: true}}
 	case f.alive:
 		problems = append(environmentProblems(f), workerProblems(f)...)
 	default:
@@ -81,12 +86,25 @@ func evaluate(f facts) report {
 		if i > 0 && !strings.HasSuffix(problems[0].reason, p.reason) {
 			r.warnings = append(r.warnings, p.reason)
 		}
-		addFix(p.fix)
+		for _, fix := range p.fixes {
+			addFix(fix)
+		}
 		needRestart = needRestart || p.restart
 	}
-	if f.claudeFound && f.loggedIn && f.loginExpires.After(f.now) && f.loginExpires.Sub(f.now) < expiryWarning {
-		r.warnings = append(r.warnings, "로그인 만료 임박: "+f.loginExpires.Format("2006-01-02 15:04"))
-		addFix("claude auth login")
+	// 예상일일 뿐이라 지나도 일할 수 없음으로 판정하지 않음. 실제 만료는 작업의 401 로 확인.
+	if expires := f.token.Expires; !expires.IsZero() && expires.Sub(f.now) < expiryWarning {
+		text := "Claude 토큰 만료 임박(예상): "
+		if !expires.After(f.now) {
+			text = "Claude 토큰의 예상 만료일 지남: "
+		}
+		r.warnings = append(r.warnings, text+expires.Local().Format("2006-01-02"))
+		for _, fix := range tokenFixes {
+			addFix(fix)
+		}
+	}
+	// 살아 있지 않은 워커의 이미지는 start 가 빌드.
+	if f.alive && f.dockerFound && f.dockerErr == nil && !f.image {
+		r.warnings = append(r.warnings, "Claude 실행 이미지 없음. 워커가 다음 작업 전에 빌드")
 	}
 	if f.alive && f.state != nil && f.state.Service && f.config.Revision != "" && f.state.ConfigRevision != f.config.Revision {
 		r.warnings = append(r.warnings, "저장한 설정이 실행 중인 워커에 미반영")
@@ -111,20 +129,22 @@ func environmentProblems(f facts) []problem {
 	var problems []problem
 	// 죽은 워커는 고친 뒤 어차피 다시 시작.
 	switch {
-	case !f.claudeFound:
-		problems = append(problems, problem{reason: "claude 실행 파일 없음", fix: "Claude Code 설치", restart: true})
-	case f.loginErr != nil:
-		problems = append(problems, problem{reason: "claude 로그인 확인 실패: " + f.loginErr.Error(), fix: "claude auth status"})
-	case !f.loggedIn:
-		problems = append(problems, problem{reason: "claude 로그아웃 상태", fix: "claude auth login"})
-	case !f.loginExpires.IsZero() && !f.loginExpires.After(f.now):
-		problems = append(problems, problem{reason: "claude 로그인 만료", fix: "claude auth login"})
+	case !f.dockerFound:
+		problems = append(problems, problem{reason: "docker 실행 파일 없음", fixes: []string{"Docker 설치"}, restart: true})
+	case f.dockerErr != nil:
+		problems = append(problems, problem{reason: claude.ErrNoDaemon.Error(), fixes: []string{"Docker 실행"}})
+	}
+	switch {
+	case f.tokenErr != nil:
+		problems = append(problems, problem{reason: "Claude 토큰 파일 확인 실패: " + f.tokenErr.Error()})
+	case !f.token.Found():
+		problems = append(problems, problem{reason: "Claude 토큰 없음", fixes: tokenFixes})
 	}
 	switch {
 	case errors.Is(f.ping, errTokenRejected):
-		problems = append(problems, problem{reason: errTokenRejected.Error(), fix: "squidward worker setup", restart: true})
+		problems = append(problems, problem{reason: errTokenRejected.Error(), fixes: []string{"squidward worker setup"}, restart: true})
 	case f.ping != nil:
-		problems = append(problems, problem{reason: f.ping.Error(), fix: "서버 " + f.config.Server + " 실행 확인"})
+		problems = append(problems, problem{reason: f.ping.Error(), fixes: []string{"서버 " + f.config.Server + " 실행 확인"}})
 	}
 	return problems
 }
@@ -133,24 +153,27 @@ func workerProblems(f facts) []problem {
 	st := f.state
 	switch {
 	case f.alive && (st == nil || st.State == api.Stopped):
-		return []problem{{reason: "워커가 시작 또는 종료 중", fix: "squidward worker status"}}
+		return []problem{{reason: "워커가 시작 또는 종료 중", fixes: []string{"squidward worker status"}}}
 	case f.alive:
 		var problems []problem
+		if st.Cause == worker.CauseNotReady {
+			problems = append(problems, problem{reason: st.Reason, fixes: []string{"squidward worker logs"}})
+		}
 		// 남은 작업을 실행하는 동안의 휴식도 새 작업은 가져오지 않음.
 		if !st.Until.IsZero() {
 			problems = append(problems, problem{reason: "한도 초과로 휴식 중, " + st.Until.Format("15:04") + " 까지"})
 		}
 		if !st.Connected && f.ping == nil {
-			problems = append(problems, problem{reason: "워커의 마지막 서버 요청 실패", fix: "squidward worker logs"})
+			problems = append(problems, problem{reason: "워커의 마지막 서버 요청 실패", fixes: []string{"squidward worker logs"}})
 		}
 		return problems
 	case st != nil && st.State == api.Stopped && st.Cause != worker.CauseShutdown:
 		p := problem{reason: "워커 멈춤: " + st.Reason, restart: true}
 		switch st.Cause {
 		case worker.CauseToken:
-			p.fix = "squidward worker setup"
+			p.fixes = []string{"squidward worker setup"}
 		case worker.CauseLogin:
-			p.fix = "claude auth login"
+			p.fixes = tokenFixes
 		}
 		return []problem{p}
 	case st != nil && st.State != api.Stopped:
@@ -194,27 +217,28 @@ func (c *CLI) status(ctx context.Context) error {
 		f.ping, f.pinged = c.Ping(ctx, server, f.config.Token), true
 	}
 
-	claudePath := ""
+	docker := ""
 	if f.state != nil {
-		claudePath = f.state.Claude
+		docker = f.state.Docker
 	}
-	if _, err := os.Stat(claudePath); claudePath == "" || (!f.alive && err != nil) {
-		claudePath, _ = c.LookPath("claude")
+	if _, err := os.Stat(docker); docker == "" || (!f.alive && err != nil) {
+		docker, _ = c.LookPath("docker")
 	}
-	var version string
-	if claudePath != "" {
-		if path, err := c.LookPath(claudePath); err == nil {
-			f.claudeFound = true
-			runner := c.Claude(path)
-			f.loggedIn, f.loginErr = runner.LoggedIn(ctx)
-			info := runner.Describe(ctx)
-			f.loginExpires, version = info.LoginExpiresAt, info.Version
+	var dockerVersion string
+	if docker != "" {
+		if path, err := c.LookPath(docker); err == nil {
+			f.dockerFound = true
+			sandbox := c.Sandbox(path, io.Discard)
+			if dockerVersion, f.dockerErr = sandbox.Daemon(ctx); f.dockerErr == nil {
+				f.image, f.dockerErr = sandbox.HasImage(ctx)
+			}
 		}
 	}
+	f.token, f.tokenErr = claude.ReadToken(c.Paths.ClaudeEnv())
 
 	r := evaluate(f)
 	c.say("%s", r.headline)
-	c.print(f, server, version)
+	c.print(f, server, dockerVersion)
 	for _, w := range r.warnings {
 		c.say("주의: %s", w)
 	}
@@ -231,14 +255,14 @@ func (c *CLI) status(ctx context.Context) error {
 }
 
 // print 는 첫 줄 아래의 세부 항목.
-func (c *CLI) print(f facts, server, claudeVersion string) {
+func (c *CLI) print(f facts, server, dockerVersion string) {
 	row := func(label, value string) { c.say("  %s%s%s", label, strings.Repeat(" ", 12-width(label)), value) }
 	st := f.state
 
 	state := "실행 중이 아님"
 	switch {
 	case f.alive && st != nil:
-		state = map[api.WorkerState]string{api.Idle: "대기", api.Busy: "실행", api.Resting: "휴식", api.Stopped: "종료 중"}[st.State]
+		state = map[api.WorkerState]string{api.Idle: "대기", api.Busy: "실행", api.Resting: "휴식", api.Blocked: "환경 대기", api.Stopped: "종료 중"}[st.State]
 		mode := "터미널"
 		if st.Service {
 			mode = "백그라운드"
@@ -278,25 +302,36 @@ func (c *CLI) print(f facts, server, claudeVersion string) {
 		row("서버", server+" (접속 가능, 토큰 확인)")
 	}
 
-	login := "알 수 없음"
+	docker := "접속 불가"
 	switch {
-	case f.claudeFound && f.loginErr == nil && !f.loggedIn:
-		login = "로그아웃"
-	case !f.loginExpires.IsZero():
-		days := int(f.loginExpires.Sub(f.now).Hours() / 24)
-		login = fmt.Sprintf("만료 %s (%d일 남음)", f.loginExpires.Format("2006-01-02"), max(days, 0))
-	case f.loggedIn:
-		login = "로그인됨, 만료일 알 수 없음"
+	case !f.dockerFound:
+		docker = "실행 파일 없음"
+	case f.dockerErr == nil && f.image:
+		docker = "접속 가능 (" + dockerVersion + "), 이미지 있음"
+	case f.dockerErr == nil:
+		docker = "접속 가능 (" + dockerVersion + "), 이미지 없음"
 	}
-	row("로그인", login)
+	row("Docker", docker)
+
+	token := "없음"
+	switch {
+	case f.tokenErr != nil:
+		token = "확인 불가"
+	case f.token.APIKey:
+		token = "API 키"
+	case !f.token.Expires.IsZero():
+		days := int(f.token.Expires.Sub(f.now).Hours() / 24)
+		token = fmt.Sprintf("저장됨, 예상 만료 %s (%d일 남음)", f.token.Expires.Local().Format("2006-01-02"), max(days, 0))
+	case f.token.OAuth:
+		token = "저장됨, 만료일 알 수 없음"
+	}
+	row("Claude 토큰", token)
 
 	version := "squidward " + worker.Version()
 	if f.alive && st != nil {
 		version = "squidward " + st.Version
 	}
-	if claudeVersion != "" {
-		version += ", claude " + claudeVersion
-	}
+	version += ", claude " + claude.Version
 	row("버전", version)
 
 	logs := c.Paths.Log()

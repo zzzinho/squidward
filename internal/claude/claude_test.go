@@ -1,11 +1,15 @@
 package claude
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -50,45 +54,101 @@ func TestClassify(t *testing.T) {
 	}
 }
 
-// fakeClaude 는 셸 스크립트를 claude 자리에 세움.
-func fakeClaude(t *testing.T, script string) Runner {
-	path := filepath.Join(t.TempDir(), "claude")
-	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script), 0o700); err != nil {
+// fake 는 docker 자리에 세운 셸 스크립트의 하위 명령별 내용. 빈 항목은 정상 동작.
+type fake struct {
+	// run 은 `docker run` 의 내용. auth 는 그중 `claude auth status`.
+	run, auth, version, image, build, ps, rm string
+}
+
+const testToken = "sk-ant-oat01-SECRET"
+
+// fakeDocker 는 호출을 rec/calls 에 남기는 docker 와 토큰 파일을 가진 Runner.
+func fakeDocker(t *testing.T, f fake) (r *Runner, rec string) {
+	rec = t.TempDir()
+	body := func(script, fallback string) string {
+		if script == "" {
+			return fallback
+		}
+		return script
+	}
+	script := "#!/bin/sh\nREC=" + rec + "\n" + `printf '%s\n' "$*" >>"$REC/calls"
+case "$1" in
+version)
+` + body(f.version, "echo 29.0") + `
+;;
+image)
+` + body(f.image, "echo abc123") + `
+;;
+build)
+` + body(f.build, "cat >/dev/null") + `
+;;
+context) echo ctx ;;
+ps)
+` + body(f.ps, ":") + `
+;;
+rm)
+` + body(f.rm, ":") + `
+;;
+run)
+case "$*" in
+*"claude auth status") ` + body(f.auth, "exit 0") + ` ;;
+esac
+` + body(f.run, `echo '{"type":"result","is_error":false,"result":"ok"}'`) + `
+;;
+esac
+`
+	docker, envFile := filepath.Join(rec, "docker"), filepath.Join(rec, "claude.env")
+	if err := errors.Join(os.WriteFile(docker, []byte(script), 0o700),
+		os.WriteFile(envFile, []byte("CLAUDE_CODE_OAUTH_TOKEN="+testToken+"\n"), 0o600)); err != nil {
 		t.Fatal(err)
 	}
-	return Runner{Path: path}
+	return &Runner{Docker: docker, EnvFile: envFile, Install: "inst", grace: 2 * time.Second}, rec
+}
+
+func read(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 func TestRunIsolation(t *testing.T) {
-	t.Setenv("ANTHROPIC_API_KEY", "leak")
-	record := filepath.Join(t.TempDir(), "record")
-	r := fakeClaude(t, `{ env; echo "cwd-entries=$(ls -A | wc -l | tr -d ' ')"; echo "args=$*"; echo "stdin=["; cat; echo "]"; } > `+record+`
-echo '{"type":"result","is_error":false,"result":"ok"}'`)
-	got := r.Run(context.Background(), api.JobRequest{Model: "m", System: "secret-system", Prompt: "/context"}, nil)
+	t.Setenv("ANTHROPIC_API_KEY", "leak-key")
+	t.Setenv("SQUIDWARD_WORKER_TOKEN", "leak-token")
+	t.Setenv("DOCKER_HOST", "unix:///x.sock")
+	r, rec := fakeDocker(t, fake{run: `env >"$REC/env"; for a in "$@"; do printf '%s\n' "$a"; done >"$REC/args"; cat >"$REC/stdin"
+echo '{"type":"result","is_error":false,"result":"ok"}'`})
+	got := r.Run(context.Background(), api.JobRequest{Model: "m", System: "비밀-system", Prompt: "/context"}, nil)
 	if got.Verdict != llm.Succeeded {
 		t.Fatalf("got %+v", got)
 	}
-	b, err := os.ReadFile(record)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seen := string(b)
+	args := "\n" + read(t, filepath.Join(rec, "args"))
+	env, stdin := read(t, filepath.Join(rec, "env")), read(t, filepath.Join(rec, "stdin"))
+	has := func(seq ...string) bool { return strings.Contains(args, "\n"+strings.Join(seq, "\n")+"\n") }
 	tests := []struct {
 		name string
-		text string
-		want bool
+		ok   bool
 	}{
-		{"재시도 횟수는 낮춰서 전달", "CLAUDE_CODE_MAX_RETRIES=2\n", true},
-		{"허용 목록 밖의 환경 변수는 미전달", "ANTHROPIC_API_KEY", false},
-		{"작업 디렉터리는 비어 있음", "cwd-entries=0\n", true},
-		{"system 은 인자에 없음", "secret-system", false},
-		{"파일 읽기 차단 옵션 전달", "--restricted", true},
-		{"슬래시로 시작하는 프롬프트는 개행을 붙여 stdin 으로 전달", "stdin=[\n\n/context", true},
+		{"끝나면 삭제되는 컨테이너", has("--rm", "--interactive", "--init", "--pull=never")},
+		{"설치를 가리키는 label", has("--label", installLabel+"=inst")},
+		{"읽기 전용과 tmpfs", has("--read-only", "--tmpfs", "/tmp", "--tmpfs", "/home/claude:uid=10001,gid=10001,mode=0700")},
+		{"권한 제거와 상한", has("--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "1g", "--pids-limit", "256")},
+		{"호스트 폴더 연결 없음", !has("-v") && !has("--volume") && !has("--mount") && !strings.Contains(args, "\n--volume=") && !strings.Contains(args, "\n--mount=")},
+		{"토큰은 파일 경로로만 전달", has("--env-file", r.EnvFile) && !strings.Contains(args, testToken) && !strings.Contains(env, testToken)},
+		{"재시도 횟수는 낮춰서 전달", has("--env", "CLAUDE_CODE_MAX_RETRIES=2")},
+		{"docker 에는 호스트의 비밀 환경 변수를 주지 않음", !strings.Contains(env, "leak-")},
+		{"docker 접속 환경 변수는 전달", strings.Contains(env, "DOCKER_HOST=unix:///x.sock\n")},
+		{"system 은 인자에 없음", !strings.Contains(args, "비밀-system")},
+		{"system 의 바이트 수를 알림", has(splitSystem, "sh", strconv.Itoa(len("비밀-system")), systemFile, "claude", "-p")},
+		{"stdin 은 system 뒤에 개행을 붙인 슬래시 프롬프트", stdin == "비밀-system\n/context"},
+		{"파일 읽기 차단 옵션 전달", has("--restricted") && has("--settings="+denyReads)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if strings.Contains(seen, tt.text) != tt.want {
-				t.Errorf("contains %q = %v, want %v\n%s", tt.text, !tt.want, tt.want, seen)
+			if !tt.ok {
+				t.Errorf("args:%s\nenv:\n%s\nstdin: %q", args, env, stdin)
 			}
 		})
 	}
@@ -96,31 +156,123 @@ echo '{"type":"result","is_error":false,"result":"ok"}'`)
 
 func TestRunFailures(t *testing.T) {
 	const noStatus = `echo '{"type":"result","is_error":true,"api_error_status":null}'; exit 1`
+	// downAfterRun 은 run 뒤에 Docker 가 꺼진 상황.
+	const downAfterRun = `if [ -e "$REC/down" ]; then exit 1; fi; echo 29.0`
+	const imageDownAfterRun = `if [ -e "$REC/down" ]; then exit 1; fi; echo abc123`
 	tests := []struct {
 		name    string
-		runner  Runner
-		timeout time.Duration
+		fake    fake
+		change  func(*Runner)
 		verdict llm.Verdict
+		reason  string
 	}{
-		{"auth status 가 exit 1 이면 로그아웃", fakeClaude(t, `if [ "$1" = auth ]; then exit 1; fi; `+noStatus), time.Minute, llm.LoggedOut},
-		{"auth status 가 exit 0 이면 일시 오류", fakeClaude(t, `if [ "$1" = auth ]; then exit 0; fi; `+noStatus), time.Minute, llm.Transient},
-		{"실행 파일이 없으면 워커 사용 불가", Runner{Path: "/nonexistent/claude"}, time.Minute, llm.Unavailable},
-		{"시간 상한을 넘으면 하위 프로세스까지 종료", fakeClaude(t, `sleep 60; echo done`), 200 * time.Millisecond, llm.Transient},
+		{name: "auth status 가 exit 1 이면 로그아웃", fake: fake{run: noStatus, auth: "exit 1"}, verdict: llm.LoggedOut},
+		{name: "auth status 가 exit 0 이면 일시 오류", fake: fake{run: noStatus}, verdict: llm.Transient},
+		{name: "docker 실행 파일이 없으면 워커 사용 불가", change: func(r *Runner) { r.Docker = "/nonexistent/docker" }, verdict: llm.Unavailable},
+		{name: "토큰 파일이 없으면 로그아웃", change: func(r *Runner) { r.EnvFile += ".none" }, verdict: llm.LoggedOut, reason: "토큰 필요"},
+		{name: "접속 실패의 exit 1 은 claude 오류로 보지 않음", fake: fake{run: `touch "$REC/down"; exit 1`, version: downAfterRun, image: imageDownAfterRun}, verdict: llm.NotReady, reason: "Docker"},
+		{name: "로그인 확인 중의 접속 실패는 로그아웃이 아님", fake: fake{run: noStatus, auth: `touch "$REC/down"; exit 1`, version: downAfterRun}, verdict: llm.NotReady, reason: "Docker"},
+		{name: "이미지가 없어지면 다시 갖출 때까지 대기", fake: fake{run: "exit 125", image: ":"}, verdict: llm.NotReady, reason: "이미지 없음"},
+		{name: "Docker 가 정상인데 exit 125 면 워커 사용 불가", fake: fake{run: "echo 'bad line " + testToken + "' >&2; exit 125"}, verdict: llm.Unavailable, reason: "exit 125"},
+		{name: "컨테이너가 메모리 상한에 죽으면 일시 오류", fake: fake{run: "exit 137"}, verdict: llm.Transient},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), tt.timeout)
-			defer cancel()
-			start := time.Now()
-			got := tt.runner.Run(ctx, api.JobRequest{Model: "m", Prompt: "p"}, nil)
-			if got.Verdict != tt.verdict {
-				t.Errorf("verdict = %s (%s), want %s", got.Verdict, got.Reason, tt.verdict)
+			r, _ := fakeDocker(t, tt.fake)
+			var progress bytes.Buffer
+			r.Progress = &progress
+			if tt.change != nil {
+				tt.change(r)
 			}
-			// 자식의 자식이 파이프를 쥐고 있으면 WaitDelay(5초)까지 지연.
-			if elapsed := time.Since(start); tt.timeout < time.Second && elapsed > 4*time.Second {
-				t.Errorf("took %s", elapsed)
+			got := r.Run(context.Background(), api.JobRequest{Model: "m", Prompt: "p"}, nil)
+			if got.Verdict != tt.verdict || !strings.Contains(got.Reason, tt.reason) {
+				t.Errorf("got (%s, %q), want (%s, %q)", got.Verdict, got.Reason, tt.verdict, tt.reason)
+			}
+			if strings.Contains(got.Reason+progress.String(), testToken) {
+				t.Errorf("토큰 노출: %q %q", got.Reason, progress.String())
 			}
 		})
+	}
+}
+
+func TestRunCanceled(t *testing.T) {
+	// created 는 컨테이너. rm 은 컨테이너가 있을 때만 docker run 을 끝냄.
+	const rm = `if [ -e "$REC/created" ]; then kill "$(cat "$REC/pid")"; rm "$REC/created"; fi`
+	const running = `echo $$ >"$REC/pid"; touch "$REC/created"; exec sleep 60`
+	tests := []struct {
+		name    string
+		run, rm string
+	}{
+		{"실행 중이면 컨테이너를 이름으로 삭제", running, rm},
+		{"만들어지기 전의 중단은 생긴 뒤에 다시 삭제", "sleep 1; " + running, rm},
+		{"삭제가 듣지 않으면 docker 명령을 종료", "exec sleep 60", ":"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, rec := fakeDocker(t, fake{run: tt.run, rm: tt.rm})
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			got := r.Run(ctx, api.JobRequest{Model: "m", Prompt: "p"}, nil)
+			if got.Verdict != llm.Transient || time.Since(start) > 8*time.Second {
+				t.Fatalf("got %+v after %s", got, time.Since(start))
+			}
+			calls := read(t, filepath.Join(rec, "calls"))
+			_, name, _ := strings.Cut(calls, "--name ")
+			name, _, _ = strings.Cut(name, " ")
+			if !strings.HasPrefix(name, "squidward-") || !strings.Contains(calls, "rm --force "+name+"\n") {
+				t.Errorf("calls:\n%s", calls)
+			}
+			if _, err := os.Stat(filepath.Join(rec, "created")); err == nil {
+				t.Error("컨테이너가 남음")
+			}
+		})
+	}
+}
+
+func TestPrepare(t *testing.T) {
+	const down = "exit 1"
+	tests := []struct {
+		name   string
+		fake   fake
+		sweep  bool
+		err    string
+		builds int
+		// removed 는 Prepare 두 번 동안의 정리 명령 수.
+		removed int
+	}{
+		{name: "이미지가 있으면 빌드하지 않음"},
+		{name: "이미지가 없으면 빌드", fake: fake{image: ":"}, builds: 2},
+		{name: "Docker 에 접속할 수 없음", fake: fake{image: down, version: down}, err: "Docker 에 접속할 수 없음"},
+		{name: "빌드 실패의 문구에는 출력을 담지 않음", fake: fake{image: ":", build: "echo /Users/x >&2; exit 1"}, err: "Claude 실행 이미지 빌드 실패", builds: 2},
+		{name: "남은 컨테이너는 처음 한 번만 삭제", fake: fake{ps: "echo c1; echo c2"}, sweep: true, removed: 1},
+		{name: "Sweep 이 아니면 삭제하지 않음", fake: fake{ps: "echo c1"}},
+		{name: "정리에 실패하면 다음에 다시 시도", fake: fake{ps: "echo c1", rm: "exit 1"}, sweep: true, err: "컨테이너 정리 실패", removed: 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, rec := fakeDocker(t, tt.fake)
+			r.Sweep = tt.sweep
+			for range 2 {
+				err := r.Prepare(context.Background())
+				if (err == nil) != (tt.err == "") || err != nil && (!strings.Contains(err.Error(), tt.err) || strings.Contains(err.Error(), "/")) {
+					t.Fatalf("Prepare() = %v, want %q", err, tt.err)
+				}
+			}
+			calls := read(t, filepath.Join(rec, "calls"))
+			if strings.Count(calls, "build --tag "+Image+" -\n") != tt.builds || strings.Count(calls, "rm --force c1") != tt.removed {
+				t.Errorf("calls:\n%s", calls)
+			}
+			if tt.sweep && !strings.Contains(calls, "ps --all --quiet --filter label="+installLabel+"=inst\n") {
+				t.Errorf("label 로 거르지 않음:\n%s", calls)
+			}
+		})
+	}
+}
+
+func TestImage(t *testing.T) {
+	if !strings.Contains(string(dockerfile), "@anthropic-ai/claude-code@"+Version+" ") || !strings.HasPrefix(Image, "squidward-claude:"+Version+"-") {
+		t.Errorf("Dockerfile 과 Version 불일치: %s", Image)
 	}
 }
 
@@ -154,7 +306,7 @@ func TestRunStream(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := fakeClaude(t, `if [ "$1" = auth ]; then exit 0; fi`+"\n"+tt.script)
+			r, _ := fakeDocker(t, fake{run: tt.script})
 			var chunks []string
 			got := r.Run(context.Background(), api.JobRequest{Model: "m", Prompt: "p", Stream: tt.stream},
 				func(s string) { chunks = append(chunks, s) })
@@ -176,14 +328,9 @@ func TestRunArgs(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			record := filepath.Join(t.TempDir(), "args")
-			r := fakeClaude(t, `echo "$*" > `+record+"\n"+`echo '{"type":"result","is_error":false,"result":"ok"}'`)
+			r, rec := fakeDocker(t, fake{})
 			r.Run(context.Background(), api.JobRequest{Model: "m", Prompt: "p", Stream: tt.stream}, nil)
-			b, err := os.ReadFile(record)
-			if err != nil {
-				t.Fatal(err)
-			}
-			args := string(b)
+			args := read(t, filepath.Join(rec, "calls"))
 			if !strings.Contains(args, "--output-format stream-json --verbose") || strings.Contains(args, "--include-partial-messages") != tt.partial {
 				t.Errorf("args = %s", args)
 			}
@@ -192,25 +339,16 @@ func TestRunArgs(t *testing.T) {
 }
 
 func TestDescribe(t *testing.T) {
-	const version = `if [ "$1" = --version ]; then echo "9.9.9 (Claude Code)"; exit 0; fi; `
-	expiry := time.Date(2027, 1, 16, 14, 58, 13, 573e6, time.UTC)
-	tests := []struct {
-		name   string
-		status string
-		expiry time.Time
-	}{
-		{"로그인 만료 시각을 읽음", `echo '{"loggedIn":true,"email":"a@example.com","orgId":"o","loginExpiresAt":"2027-01-16T14:58:13.573Z"}'`, expiry},
-		{"필드가 없으면 알 수 없음", `echo '{"loggedIn":true,"email":"a@example.com"}'`, time.Time{}},
-		{"해석할 수 없는 값은 알 수 없음", `echo '{"loginExpiresAt":"soon"}'`, time.Time{}},
-		{"JSON 이 아니면 알 수 없음", `echo 'Logged in as a@example.com'`, time.Time{}},
-		{"로그아웃이면 알 수 없음", `echo '{"loggedIn":false}'; exit 1`, time.Time{}},
+	r, rec := fakeDocker(t, fake{})
+	saved := time.Date(2027, 1, 16, 14, 58, 13, 0, time.UTC)
+	if err := os.WriteFile(r.EnvFile, SetToken(nil, testToken, saved), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := fakeClaude(t, version+tt.status).Describe(context.Background())
-			if got.Version != "9.9.9 (Claude Code)" || !got.LoginExpiresAt.Equal(tt.expiry) {
-				t.Errorf("got %+v", got)
-			}
-		})
+	got := r.Describe(context.Background())
+	if got.Version != Version || !got.LoginExpiresAt.Equal(saved.Add(tokenLifetime)) {
+		t.Errorf("got %+v", got)
+	}
+	if calls := read(t, filepath.Join(rec, "calls")); calls != "" {
+		t.Errorf("docker 호출: %s", calls)
 	}
 }

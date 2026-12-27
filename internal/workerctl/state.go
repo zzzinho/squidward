@@ -19,7 +19,7 @@ type State struct {
 	// Service 는 서비스 관리자 아래에서 실행했다는 표시. 로그가 파일에 남음.
 	Service        bool   `json:"service"`
 	Server         string `json:"server"`
-	Claude         string `json:"claude"`
+	Docker         string `json:"docker"`
 	Executable     string `json:"executable"`
 	ConfigRevision string `json:"config_revision"`
 }

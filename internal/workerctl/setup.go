@@ -6,11 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"strings"
+	"time"
 	"unicode"
 
 	"golang.org/x/term"
+
+	"github.com/zzzinho/squidward/internal/claude"
 )
 
 // setup 은 접속과 토큰을 확인한 설정만 저장. 빈 입력은 기본값.
@@ -66,19 +70,59 @@ func (c *CLI) setup(ctx context.Context, server, name string) error {
 		next.Name = cmp.Or(next.Name, def.Name)
 	}
 
+	token, err := claude.ReadToken(c.Paths.ClaudeEnv())
+	if err != nil {
+		return fmt.Errorf("Claude 토큰 파일 확인 실패: %w", err)
+	}
+	label = "Claude 토큰 (`claude setup-token` 으로 발급): "
+	if token.OAuth {
+		label = "Claude 토큰 [저장됨]: "
+	}
+	claudeToken, err := c.ask(ctx, label, true)
+	if err != nil {
+		return err
+	}
+	if strings.ContainsFunc(claudeToken, unicode.IsControl) {
+		return errors.New("Claude 토큰에 제어 문자 포함")
+	}
+
 	if err := c.Ping(ctx, next.Server, next.Token); err != nil {
 		return fmt.Errorf("저장하지 않음. %w", err)
 	}
 	if err := saveConfig(c.Paths, next); err != nil {
 		return err
 	}
-	c.say("접속과 토큰 확인. 저장: %s", c.Paths.Config())
+	c.say("접속과 워커 토큰 확인. 저장: %s", c.Paths.Config())
+	if claudeToken != "" {
+		if err := c.saveToken(claudeToken); err != nil {
+			return err
+		}
+		c.say("Claude 토큰 저장: %s", c.Paths.ClaudeEnv())
+	}
+	switch token, err = claude.ReadToken(c.Paths.ClaudeEnv()); {
+	case err != nil:
+		return err
+	case !token.Found():
+		c.say("주의: Claude 토큰 없음. `claude setup-token` 으로 발급한 뒤 `squidward worker setup` 다시 실행")
+		return nil
+	case token.APIKey && token.OAuth:
+		c.say("주의: %s 의 API 키가 Claude 토큰보다 먼저 쓰임", c.Paths.ClaudeEnv())
+	}
 	if c.Service != nil {
 		c.say("다음: squidward worker start")
 	} else {
 		c.say("다음: squidward worker run")
 	}
 	return nil
+}
+
+// saveToken 은 운영자가 적은 다른 줄을 두고 토큰 줄만 바꿈.
+func (c *CLI) saveToken(token string) error {
+	old, err := os.ReadFile(c.Paths.ClaudeEnv())
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return writeFile(c.Paths.ClaudeEnv(), claude.SetToken(old, token, time.Now()))
 }
 
 // ask 는 한 줄 입력. 뒤의 질문이 쓸 stdin 을 남기도록 한 바이트씩 읽음.

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zzzinho/squidward/internal/api"
+	"github.com/zzzinho/squidward/internal/claude"
 	"github.com/zzzinho/squidward/internal/service"
 )
 
@@ -43,8 +44,8 @@ func (c *CLI) start(ctx context.Context, bin string) error {
 			return err
 		}
 		if st != nil && st.PID == info.PID && st.State != api.Stopped && locked(c.Paths) {
-			// claude 를 못 찾는 셸에서 부른 경우는 실행 중인 것을 그대로 둠.
-			same := st.ConfigRevision == cfg.Revision && st.Executable == exeID && (lookErr != nil || st.Claude == path)
+			// docker 를 못 찾는 셸에서 부른 경우는 실행 중인 것을 그대로 둠.
+			same := st.ConfigRevision == cfg.Revision && st.Executable == exeID && (lookErr != nil || st.Docker == path)
 			if same {
 				c.say("이미 실행 중 (pid %d). 상태: squidward worker status", info.PID)
 				return nil
@@ -69,7 +70,7 @@ func (c *CLI) start(ctx context.Context, bin string) error {
 
 	since := time.Now()
 	spec := service.Spec{
-		Args:     []string{exe, "worker", "run", "--service", "--claude=" + path},
+		Args:     []string{exe, "worker", "run", "--service", "--docker=" + path},
 		Env:      c.serviceEnv(),
 		ErrorLog: c.Paths.CrashLog(),
 	}
@@ -85,7 +86,7 @@ func (c *CLI) start(ctx context.Context, bin string) error {
 
 // preflight 는 백그라운드 워커가 볼 설정으로 점검하고 처음 실패한 것을 알림.
 // 셸의 환경 변수는 백그라운드에 전달되지 않으므로 저장된 값만 사용.
-func (c *CLI) preflight(ctx context.Context, claudePath string, lookErr error) (Config, error) {
+func (c *CLI) preflight(ctx context.Context, docker string, lookErr error) (Config, error) {
 	cfg, err := loadConfig(c.Paths)
 	if err != nil {
 		return cfg, fmt.Errorf("%w\n다음: squidward worker setup", err)
@@ -100,14 +101,28 @@ func (c *CLI) preflight(ctx context.Context, claudePath string, lookErr error) (
 		}
 	}
 	if lookErr != nil {
-		return cfg, errors.New("claude 실행 파일 없음\n다음: Claude Code 설치 (https://code.claude.com/docs/en/setup) 뒤 `squidward worker start`, 또는 `squidward worker start --claude <경로>`")
+		return cfg, errors.New("docker 실행 파일 없음\n다음: Docker 설치 (https://docs.docker.com/get-docker/) 뒤 `squidward worker start`, 또는 `squidward worker start --docker <경로>`")
 	}
-	in, err := c.Claude(claudePath).LoggedIn(ctx)
+	sandbox := c.Sandbox(docker, c.Out)
+	if _, err := sandbox.Daemon(ctx); err != nil {
+		return cfg, fmt.Errorf("%w\n다음: Docker 실행 뒤 `squidward worker start`", err)
+	}
+	token, err := claude.ReadToken(c.Paths.ClaudeEnv())
 	if err != nil {
-		return cfg, fmt.Errorf("claude 로그인 확인 실패 (%s): %w\n다음: %s auth status", claudePath, err, claudePath)
+		return cfg, fmt.Errorf("Claude 토큰 파일 확인 실패: %w", err)
 	}
-	if !in {
-		return cfg, errors.New("claude 로그아웃 상태\n다음: claude auth login")
+	if !token.Found() {
+		return cfg, errors.New("Claude 토큰 없음\n다음: `claude setup-token` 으로 발급한 뒤 `squidward worker setup`")
+	}
+	if !token.Expires.IsZero() && !token.Expires.After(time.Now()) {
+		c.say("주의: Claude 토큰의 예상 만료일(%s) 지남", token.Expires.Local().Format("2006-01-02"))
+	}
+	has, err := sandbox.HasImage(ctx)
+	if err == nil && !has {
+		err = sandbox.Build(ctx)
+	}
+	if err != nil {
+		return cfg, fmt.Errorf("%w\n다음: 위의 출력과 Docker 의 네트워크, 디스크 확인 뒤 `squidward worker start`", err)
 	}
 	switch err := c.Ping(ctx, cfg.Server, cfg.Token); {
 	case errors.Is(err, errTokenRejected):
@@ -118,7 +133,8 @@ func (c *CLI) preflight(ctx context.Context, claudePath string, lookErr error) (
 	return cfg, nil
 }
 
-// serviceEnv 는 launchd 의 기본 PATH 에 없는 실행 파일(node 등)을 위해 현재 셸의 PATH 를 전달.
+// serviceEnv 는 launchd 의 기본 PATH 에 없는 실행 파일(docker 의 보조 프로그램 등)을 위해 현재 셸의 PATH 를,
+// 같은 Docker 에 접속하도록 DOCKER_ 환경 변수를 전달.
 func (c *CLI) serviceEnv() map[string]string {
 	env := map[string]string{}
 	var dirs []string
@@ -129,6 +145,11 @@ func (c *CLI) serviceEnv() map[string]string {
 	}
 	if len(dirs) > 0 {
 		env["PATH"] = strings.Join(dirs, string(filepath.ListSeparator))
+	}
+	for _, name := range claude.DockerEnv {
+		if v := c.Getenv(name); v != "" && strings.HasPrefix(name, "DOCKER_") {
+			env[name] = v
+		}
 	}
 	if c.Paths.Home != "" {
 		env[homeEnv] = c.Paths.Home

@@ -35,7 +35,8 @@ type Result struct {
 
 // Info 의 빈 값은 알 수 없음.
 type Info struct {
-	Version        string
+	Version string
+	// LoginExpiresAt 은 실행부가 아는 자격 증명의 만료 시각. 예상일 수 있음.
 	LoginExpiresAt time.Time
 }
 
