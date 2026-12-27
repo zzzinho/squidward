@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -307,21 +308,27 @@ func (s *Store) Get(ctx context.Context, caller api.Caller, id string) (api.Job,
 	return job, err
 }
 
-// nextJobRow 는 차례인 호출자의 가장 먼저 등록된 queued 작업. ?1 은 target, ?2 는 stream.
+// nextJobRow 는 차례인 호출자의 가장 먼저 등록된 queued 작업. ?1 은 target, {stream} 은 nextJobRows 에서 채움.
 // 대기 중인 호출자를 jobs_queue 에서 하나씩 건너뛰며 찾아, 비용이 대기 작업 수가 아닌 호출자 수에 비례.
 const nextJobRow = `
 	WITH RECURSIVE waiting (caller) AS (
-		SELECT min(caller) FROM jobs WHERE status = 'queued' AND target = ?1 AND stream = ?2
+		SELECT min(caller) FROM jobs WHERE status = 'queued' AND target = ?1 AND stream = {stream}
 		UNION ALL
-		SELECT (SELECT min(caller) FROM jobs WHERE status = 'queued' AND target = ?1 AND stream = ?2 AND caller > waiting.caller)
+		SELECT (SELECT min(caller) FROM jobs WHERE status = 'queued' AND target = ?1 AND stream = {stream} AND caller > waiting.caller)
 		FROM waiting WHERE caller IS NOT NULL
 	)
 	SELECT j.rowid FROM waiting
 	JOIN jobs j ON j.rowid = (
-		SELECT rowid FROM jobs WHERE status = 'queued' AND target = ?1 AND stream = ?2 AND caller = waiting.caller
+		SELECT rowid FROM jobs WHERE status = 'queued' AND target = ?1 AND stream = {stream} AND caller = waiting.caller
 		ORDER BY created_at, rowid LIMIT 1)
-	LEFT JOIN turns t ON t.target = ?1 AND t.stream = ?2 AND t.caller = waiting.caller
+	LEFT JOIN turns t ON t.target = ?1 AND t.stream = {stream} AND t.caller = waiting.caller
 	ORDER BY COALESCE(t.seq, 0), j.created_at, j.rowid LIMIT 1`
+
+// nextJobRows 는 stream 별 nextJobRow. 값을 바인딩하면 문장 컴파일 시간이 두 배라 상수로 넣음.
+var nextJobRows = map[bool]string{
+	false: strings.ReplaceAll(nextJobRow, "{stream}", "0"),
+	true:  strings.ReplaceAll(nextJobRow, "{stream}", "1"),
+}
 
 // Claim 은 target 의 queued 작업 중 stream 이 같은 것 하나를 임대. 없으면 nil. 차례도 stream 별.
 // only 가 비면 호출자를 번갈아 배정. 마지막 배정이 가장 오래된 호출자(없으면 먼저)의 등록 순서상 첫 작업.
@@ -331,10 +338,10 @@ func (s *Store) Claim(ctx context.Context, target api.Target, stream bool, only 
 	err := s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
 		c := api.Claim{LeaseToken: rand.Text()}
 		var row int64
-		query, args := nextJobRow, []any{target, stream}
+		query, args := nextJobRows[stream], []any{target}
 		if only != "" {
 			query, args = `SELECT rowid FROM jobs WHERE status = 'queued' AND target = ? AND stream = ? AND caller = ? ORDER BY created_at, rowid LIMIT 1`,
-				append(args, only)
+				append(args, stream, only)
 		}
 		err := tx.QueryRowContext(ctx, query, args...).Scan(&row)
 		if errors.Is(err, sql.ErrNoRows) {
