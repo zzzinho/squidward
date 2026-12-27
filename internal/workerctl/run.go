@@ -51,6 +51,14 @@ func (c *CLI) run(ctx context.Context, o runOptions) error {
 	}
 	log := slog.New(slog.NewTextHandler(out, nil))
 
+	if o.service && release != nil {
+		if held, _ := readState(c.Paths); held.heldForBilling() {
+			release()
+			log.Warn("추가 요금 때문에 멈춘 상태 유지. squidward worker start 로 다시 시작")
+			return nil
+		}
+	}
+
 	_, exeID, err := c.Executable()
 	if err != nil {
 		return err

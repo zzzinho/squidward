@@ -191,12 +191,12 @@ queued ──임대──▶ running ──완료──▶ succeeded
 **추가 요금**: 구독 계정에 사용량 크레딧이 켜져 있으면 구독 한도를 넘은 요청이 API 단가로 청구. 확실히 막는 방법은 claude.ai의 Settings > Usage에서 끄는 것이고, 워커의 판정은 보조 장치.
 
 - 판정 재료는 `stream-json`의 `rate_limit_event`. 2.1.358에서 받은 `rate_limit_info`에 `overageStatus: "rejected"`, `overageDisabledReason: "out_of_credits"`, `isUsingOverage: false` 포함 [측정]. `overageEnabled`는 문서의 필드이며 이 버전에서의 수신은 미확인 [문서](https://code.claude.com/docs/en/agent-sdk/typescript)
-- `isUsingOverage`가 참이면 과금 발생. `overageStatus`가 `allowed`나 `allowed_warning`이거나 `overageEnabled`가 참이면 과금 가능. 둘 다 정지하고 이유의 문구로 구분. 과금되는 계정에서 이 값들이 오는 것은 미확인 [가정]
+- `isUsingOverage`가 참이면 과금 발생. `overageStatus`가 `allowed`나 `allowed_warning`이거나 `overageEnabled`가 참이면 과금 가능. 둘 다 정지하고 이유의 문구로 구분. 가짜 API가 응답 헤더로 `overage-status: allowed`를 보내면 `claude`가 이 이벤트로 바꿔 전달하고 워커가 정지 [측정]. 실제로 과금되는 계정에서 이 값들이 오는 것은 미확인 [가정]
 - 이벤트가 없으면 알 수 없으므로 계속 처리
 - Fable은 `-p`에서 사용량 크레딧 대상이면 묻지 않고 청구 [문서](https://code.claude.com/docs/en/model-config). 이름에 `fable`이 든 모델, 요금제에 따라 1M 맥락이 크레딧 대상인 `[1m]` 접미사, 계정 설정에 따라 대상이 달라지는 `default` 별칭은 거절. `best`는 v2.1.321부터 `opus`와 같은 모델 [문서](https://code.claude.com/docs/en/model-config). Claude Code 버전을 올릴 때 별칭의 대상 재확인 필요
 - 토큰 파일에 API 키를 지정한 워커에는 정지와 거절 모두 미적용. 운영자가 API 요금을 이미 선택
 
-감수하는 것: 이벤트로 알게 되는 시점에는 요청이 이미 처리된 뒤라 최소 한 건은 청구 가능. 정지 상태를 저장하지 않으므로 크레딧을 끄지 않은 채 `worker start`를 하거나 다음 로그인의 자동 시작이 있으면 다시 한 건 처리한 뒤 정지. `[1m]`은 크레딧이 필요 없는 조합도 함께 거절.
+감수하는 것: 이벤트로 알게 되는 시점에는 요청이 이미 처리된 뒤라 최소 한 건은 청구 가능. 멈춘 이유는 상태 파일에 남아 다음 로그인의 자동 시작으로는 풀리지 않음. 크레딧을 끄지 않은 채 `worker start`를 하면 다시 한두 건 처리한 뒤 정지. `[1m]`은 크레딧이 필요 없는 조합도 함께 거절.
 
 **워커 상태**: 워커의 마지막 접속 시각과 멈춘 이유를 관리자 웹 UI에 표시. 이것이 없으면 queued가 "머신이 자는 중"인지 "로그인 만료"인지 구분 불가.
 
@@ -433,7 +433,7 @@ SDK 재시도는 4회로 상향. `retry-after`가 있으면 그 시간을 따르
 
 **출처 기록**: 시도마다 `api` 또는 `local`을 저장하고, 끝난 작업의 조회 응답과 `done` 이벤트에 `source`로 전달. 스키마 버전 6. 옛 시도는 `local`.
 
-**지연**: 가짜 API로 10회씩 두 번 잰 첫 조각의 중계 지연(가짜 API의 전송부터 호출자의 수신까지)은 중앙값 0.3ms와 1.1ms, 최대 13ms [측정]. 등록부터 첫 조각까지는 중앙값 약 100ms, 최대 268ms이고 대부분 큐를 200ms마다 확인하는 대기 [측정]. 실제 API의 지연은 별도.
+**지연**: 가짜 API로 10회씩 두 번 잰 첫 조각의 중계 지연(가짜 API의 전송부터 호출자의 수신까지)은 중앙값 0.3ms와 1.1ms, 최대 13ms [측정]. 등록이 API 처리를 바로 깨우므로 등록부터 첫 조각까지는 중앙값 1.4ms, 최대 2.7ms(15회) [측정]. 큐를 200ms마다 확인하기만 하면 중앙값 약 100ms, 최대 268ms [측정]. 실제 API의 지연은 별도.
 
 **감수하는 것**
 

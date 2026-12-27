@@ -52,8 +52,7 @@ flowchart LR
         worker -- "요청 내용만 전달" --> claude
         claude -- "외부와 끊긴 네트워크" --> relay
     end
-    anthropic["Claude API"]
-    relay --> anthropic
+    relay -- "크레딧 소진 뒤" --> claude_api
 
     caller -- "작업 등록, 스트림 수신, 결과 조회" --> api
     worker -- "작업 가져오기, 답 조각과 결과 전송" --> api
@@ -69,7 +68,7 @@ flowchart LR
 | API 처리 | 서버 안에서 실행. API 키가 있으면 작업을 Claude API로 먼저 처리하고, 크레딧이 떨어지면 워커에 양보([4](#4-api-크레딧-우선-사용-선택)) |
 | 워커 | LLM 머신에서 실행. 서버에서 가져온 작업을 처리. 스트리밍과 비동기 작업을 하나씩 동시에 실행 |
 | 컨테이너 | `claude -p`를 실행하는 곳. 작업마다 새로 만들고 끝나면 삭제. LLM 머신의 폴더, 환경 변수, 계정 정보는 전달하지 않고 도구도 비활성화 |
-| 중계 | 작업 컨테이너가 밖으로 나가는 유일한 길. Claude API만 통과. 워커가 켜 있는 동안 하나 |
+| 중계 | 작업 컨테이너가 밖으로 나가는 유일한 길. Claude API만 통과. 워커가 켜져 있는 동안 하나 |
 | 관리자 웹 UI | 워커 상태, 대기 중인 작업, 실패 이유 표시. 작업 취소와 다시 실행 |
 
 서버, 워커, 웹 UI 모두 바이너리 하나에 포함.
@@ -114,7 +113,7 @@ claude setup-token
 
 구독 한도에서 요금 없이 멈추게 하려면 claude.ai의 Settings > Usage에서 사용량 크레딧 끄기. 워커의 보조 장치(API 키를 쓰면 미적용):
 
-- `claude`의 출력에서 추가 요금이 생겼거나 생길 수 있는 상태를 확인하면 그 작업의 결과를 보고한 뒤 정지. 이유와 해결 방법은 `worker status`와 관리자 화면에 표시. 확인은 요청이 처리된 뒤라 최소 한 건은 청구 가능
+- `claude`의 출력에서 추가 요금이 생겼거나 생길 수 있는 상태를 확인하면 그 작업의 결과를 보고한 뒤 정지. 이유와 해결 방법은 `worker status`와 관리자 화면에 표시. 다음 로그인의 자동 시작으로는 켜지지 않고 `worker start`로만 다시 시작. 확인은 요청이 처리된 뒤라 최소 한 건은 청구 가능
 - 묻지 않고 크레딧에 청구될 수 있는 모델은 거절: Fable, `[1m]` 접미사, `default` 별칭
 
 `setup`은 서버 주소, 워커 토큰(서버의 `SQUIDWARD_WORKER_TOKEN` 값), 워커 이름, Claude 토큰을 묻고, 접속을 확인한 뒤 저장. 첫 `start`는 `claude`를 실행할 이미지를 빌드하므로 1분 안팎 소요.
@@ -172,7 +171,7 @@ event: delta
 data: {"text":"! How can I help you today?"}
 
 event: done
-data: {"status":"succeeded","result":"Hello! How can I help you today?"}
+data: {"status":"succeeded","result":"Hello! How can I help you today?","source":"local"}
 ```
 
 - `delta`를 이어 붙이면 `done`의 `result`와 같음

@@ -56,6 +56,8 @@ type Server struct {
 	concurrency int
 	// upstream 은 API 가 없으면 nil.
 	upstream *upstream
+	// wake 는 stream 별 새 작업의 신호. API 처리가 다음 확인을 기다리지 않고 시작.
+	wake map[bool]chan struct{}
 }
 
 func New(st *store.Store, cfg Config, log *slog.Logger) (*Server, error) {
@@ -68,6 +70,7 @@ func New(st *store.Store, cfg Config, log *slog.Logger) (*Server, error) {
 			return nil, errors.New("api concurrency and recheck interval must be positive")
 		}
 		s.upstream = &upstream{recheck: cfg.Recheck}
+		s.wake = map[bool]chan struct{}{true: make(chan struct{}, 1), false: make(chan struct{}, 1)}
 	}
 	mux := http.NewServeMux()
 	s.Handler = mux
@@ -187,6 +190,10 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, caller api.Calle
 	if err != nil {
 		s.fail(w, err)
 		return
+	}
+	select {
+	case s.wake[req.Stream] <- struct{}{}:
+	default:
 	}
 	s.log.Info("job accepted", "job", id, "caller", caller, "model", req.Model, "stream", req.Stream)
 	if req.Stream {

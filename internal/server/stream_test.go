@@ -412,7 +412,8 @@ func TestClaimByStream(t *testing.T) {
 // 버퍼의 삭제는 밖에서 관찰할 수 없는 메모리라 relay 를 직접 확인.
 func TestRelayReleasesBuffers(t *testing.T) {
 	ctx := context.Background()
-	const lease = 200 * time.Millisecond
+	// 임대 만료를 기다리는 행에만 짧은 임대. 나머지는 느린 머신에서도 만료되지 않아야 함.
+	const short, long = 500 * time.Millisecond, time.Minute
 	type env struct {
 		st    *store.Store
 		r     *relay
@@ -427,24 +428,25 @@ func TestRelayReleasesBuffers(t *testing.T) {
 		}
 	}
 	tests := []struct {
-		name string
-		then func(*testing.T, env)
-		want int
+		name  string
+		lease time.Duration
+		then  func(*testing.T, env)
+		want  int
 	}{
-		{"실행 중인 시도의 버퍼는 유지", func(*testing.T, env) {}, 1},
-		{"성공하면 삭제", finish(api.Success), 0},
-		{"재시도로 끝난 시도도 삭제", finish(api.TransientError), 0},
-		{"다른 시도의 완료는 지우지 않음", func(_ *testing.T, e env) { e.r.finish(e.claim.ID, "old") }, 1},
-		{"완료 보고 없이 임대가 끝나면 삭제", func(*testing.T, env) { time.Sleep(2 * lease) }, 0},
-		{"하트비트로 연장된 임대의 버퍼는 유지", func(t *testing.T, e env) {
-			for range 4 {
-				time.Sleep(lease / 2)
+		{"실행 중인 시도의 버퍼는 유지", long, func(*testing.T, env) {}, 1},
+		{"성공하면 삭제", long, finish(api.Success), 0},
+		{"재시도로 끝난 시도도 삭제", long, finish(api.TransientError), 0},
+		{"다른 시도의 완료는 지우지 않음", long, func(_ *testing.T, e env) { e.r.finish(e.claim.ID, "old") }, 1},
+		{"완료 보고 없이 임대가 끝나면 삭제", short, func(*testing.T, env) { time.Sleep(2 * short) }, 0},
+		{"하트비트로 연장된 임대의 버퍼는 유지", short, func(t *testing.T, e env) {
+			for range 6 {
+				time.Sleep(short / 5)
 				if err := e.st.Heartbeat(ctx, e.claim.ID, e.claim.LeaseToken); err != nil {
 					t.Fatal(err)
 				}
 			}
 		}, 1},
-		{"시도 하나의 상한을 넘는 조각은 거절", func(t *testing.T, e env) {
+		{"시도 하나의 상한을 넘는 조각은 거절", long, func(t *testing.T, e env) {
 			big := strings.Repeat("a", maxFinishBody)
 			if _, err := e.r.add(ctx, e.claim.ID, api.Chunk{LeaseToken: e.claim.LeaseToken, Offset: 1, Text: big}); !errors.Is(err, errResultTooLarge) {
 				t.Fatalf("err = %v", err)
@@ -453,7 +455,7 @@ func TestRelayReleasesBuffers(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := newServerWith(t, store.Options{Lease: lease, TTL: time.Hour, MaxAttempts: 3})
+			f := newServerWith(t, store.Options{Lease: tt.lease, TTL: time.Hour, MaxAttempts: 3})
 			if _, err := f.st.Create(ctx, "blog", api.JobRequest{Model: "m", Prompt: "p", Stream: true}, ""); err != nil {
 				t.Fatal(err)
 			}

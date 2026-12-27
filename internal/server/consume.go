@@ -71,6 +71,7 @@ func (s *Server) consume(ctx context.Context, stream bool) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.wake[stream]:
 		case <-time.After(pollInterval):
 		}
 	}
