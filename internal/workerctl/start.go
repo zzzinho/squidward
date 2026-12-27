@@ -50,7 +50,7 @@ func (c *CLI) start(ctx context.Context, bin string) error {
 				return nil
 			}
 			restart = "설정이나 실행 파일이 바뀌어 다시 시작"
-			if st.JobID != "" {
+			if st.JobID != "" || st.StreamJobID != "" {
 				restart += ". 하던 작업은 서버에 반납"
 			}
 		}

@@ -41,14 +41,53 @@ const (
 	CauseRateLimit Cause = "rate_limit"
 )
 
+// lane 은 작업을 한 번에 하나씩 처리하는 통로. 오래 걸리는 작업 중에도 stream 작업이 바로 시작되도록 둘로 분리.
+type lane int
+
+const (
+	asyncLane lane = iota
+	streamLane
+	lanes
+)
+
+type currentJob struct {
+	id      string
+	started time.Time
+}
+
+// rest 는 한도 초과의 휴식. 두 통로에 함께 적용.
+type rest struct {
+	until  time.Time
+	reason string
+}
+
+// summarize 는 두 통로의 상태 하나. 정지, 실행 중, 휴식, 대기 순으로 우선.
+// 휴식 중에 실행이 남아 있으면 running 이면서 휴식의 until 과 reason 을 유지.
+func summarize(now time.Time, jobs [lanes]currentJob, limit rest, stopped *stopError) (state api.WorkerState, until time.Time, cause Cause, reason string) {
+	if stopped != nil {
+		return api.Stopped, time.Time{}, stopped.cause, stopped.reason
+	}
+	state = api.Idle
+	if now.Before(limit.until) {
+		state, until, cause, reason = api.Resting, limit.until, CauseRateLimit, limit.reason
+	}
+	if jobs != ([lanes]currentJob{}) {
+		state = api.Busy
+	}
+	return state, until, cause, reason
+}
+
 // Snapshot 은 이 머신에 남기는 워커 상태. 토큰, 프롬프트, 결과, 계정 정보 없음.
 type Snapshot struct {
-	State      api.WorkerState `json:"state"`
-	Cause      Cause           `json:"cause,omitempty"`
-	Reason     string          `json:"reason,omitempty"`
-	Until      time.Time       `json:"until,omitzero"`
-	JobID      string          `json:"job_id,omitempty"`
-	JobStarted time.Time       `json:"job_started_at,omitzero"`
+	State  api.WorkerState `json:"state"`
+	Cause  Cause           `json:"cause,omitempty"`
+	Reason string          `json:"reason,omitempty"`
+	Until  time.Time       `json:"until,omitzero"`
+	// JobID 는 비동기 작업, StreamJobID 는 stream 작업.
+	JobID            string    `json:"job_id,omitempty"`
+	JobStarted       time.Time `json:"job_started_at,omitzero"`
+	StreamJobID      string    `json:"stream_job_id,omitempty"`
+	StreamJobStarted time.Time `json:"stream_job_started_at,omitzero"`
 	// Connected 는 서버에 보낸 마지막 요청의 성공 여부.
 	Connected      bool      `json:"connected"`
 	Version        string    `json:"version"`
@@ -89,7 +128,11 @@ type Worker struct {
 	runner llm.Runner
 	log    *slog.Logger
 
-	mu       sync.Mutex
+	mu      sync.Mutex
+	jobs    [lanes]currentJob
+	limit   rest
+	stopped *stopError
+	// status, snapshot 의 상태 필드는 위 셋에서 계산.
 	status   api.WorkerStatus
 	snapshot Snapshot
 	observed Snapshot
@@ -118,6 +161,15 @@ func (w *Worker) update(change func()) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	change()
+	state, until, cause, reason := summarize(time.Now(), w.jobs, w.limit, w.stopped)
+	w.status.State, w.status.Until, w.status.Reason = state, optional(until), reason
+	// 한도 초과의 문구는 claude 출력이라 이 머신의 상태에는 남기지 않음.
+	if cause == CauseRateLimit {
+		reason = "한도 초과"
+	}
+	w.snapshot.State, w.snapshot.Until, w.snapshot.Cause, w.snapshot.Reason = state, until, cause, reason
+	w.snapshot.JobID, w.snapshot.JobStarted = w.jobs[asyncLane].id, w.jobs[asyncLane].started
+	w.snapshot.StreamJobID, w.snapshot.StreamJobStarted = w.jobs[streamLane].id, w.jobs[streamLane].started
 	if w.cfg.Observe != nil && w.snapshot != w.observed {
 		w.observed = w.snapshot
 		w.cfg.Observe(w.snapshot)
@@ -141,32 +193,59 @@ func (w *Worker) Run(ctx context.Context) error {
 		w.tick(tickCtx)
 	}()
 
-	err := w.loop(ctx)
+	err := w.serve(ctx)
 
 	stopTick()
 	<-ticked
-	cause, reason := CauseShutdown, "워커 종료"
+	final := &stopError{CauseShutdown, "워커 종료"}
 	var stopped *stopError
 	switch {
 	case errors.Is(err, workerapi.ErrUnauthorized):
-		cause, reason = CauseToken, err.Error()
+		final = &stopError{CauseToken, err.Error()}
 	case errors.As(err, &stopped):
-		cause, reason = stopped.cause, stopped.reason
+		final = stopped
 	}
-	w.setState(api.Stopped, time.Time{}, cause, reason)
-	if cause != CauseToken {
+	w.update(func() { w.stopped = final })
+	if final.cause != CauseToken {
 		w.announce(context.WithoutCancel(ctx))
 	}
 	return err
 }
 
-func (w *Worker) loop(ctx context.Context) error {
+// serve 는 두 통로를 실행. 한 통로가 더는 일할 수 없으면 다른 통로도 중단하고 첫 이유를 반환.
+func (w *Worker) serve(ctx context.Context) error {
+	ctx, halt := context.WithCancel(ctx)
+	defer halt()
+	var wg sync.WaitGroup
+	var once sync.Once
+	var failure error
+	for l := range lanes {
+		wg.Go(func() {
+			if err := w.loop(ctx, l); err != nil {
+				once.Do(func() {
+					failure = err
+					halt()
+				})
+			}
+		})
+	}
+	wg.Wait()
+	return failure
+}
+
+func (w *Worker) loop(ctx context.Context, l lane) error {
 	backoff := minBackoff
 	for ctx.Err() == nil {
+		if wait := w.restLeft(); wait > 0 {
+			sleep(ctx, wait)
+			w.update(func() {})
+			w.announce(ctx)
+			continue
+		}
 		if w.pending() {
 			w.announce(ctx)
 		}
-		claim, err := w.claim(ctx)
+		claim, err := w.claim(ctx, l)
 		if ctx.Err() == nil {
 			w.connected(err)
 		}
@@ -185,26 +264,44 @@ func (w *Worker) loop(ctx context.Context) error {
 		if claim == nil {
 			continue
 		}
-		w.update(func() { w.snapshot.JobID, w.snapshot.JobStarted = claim.ID, time.Now() })
-		w.setState(api.Busy, time.Time{}, "", "")
+		// 다른 통로의 휴식 전에 보낸 claim 은 휴식 중에도 작업을 받을 수 있음.
+		var limit rest
+		w.update(func() {
+			if time.Now().Before(w.limit.until) {
+				limit = w.limit
+				return
+			}
+			w.jobs[l] = currentJob{claim.ID, time.Now()}
+		})
+		if !limit.until.IsZero() {
+			w.giveBack(ctx, claim, limit.reason)
+			continue
+		}
 		w.announce(ctx)
 		result := w.handle(ctx, claim)
-		w.update(func() { w.snapshot.JobID, w.snapshot.JobStarted = "", time.Time{} })
+		w.update(func() { w.jobs[l] = currentJob{} })
 		switch result.Verdict {
 		case llm.LoggedOut:
 			return &stopError{CauseLogin, result.Reason}
 		case llm.Unavailable:
 			return &stopError{CauseRunner, result.Reason}
-		case llm.RateLimited:
-			w.log.Warn("rate limited, resting", "for", w.cfg.RateLimitRest)
-			w.setState(api.Resting, time.Now().Add(w.cfg.RateLimitRest), CauseRateLimit, result.Reason)
-			w.announce(ctx)
-			sleep(ctx, w.cfg.RateLimitRest)
 		}
-		w.setState(api.Idle, time.Time{}, "", "")
 		w.announce(ctx)
 	}
 	return nil
+}
+
+func (w *Worker) restLeft() time.Duration {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return time.Until(w.limit.until)
+}
+
+// giveBack 은 실행하지 않은 작업을 시도 차감 없이 반납.
+func (w *Worker) giveBack(ctx context.Context, claim *api.Claim, reason string) {
+	if err := w.report(context.WithoutCancel(ctx), claim, api.Outcome{Kind: api.WorkerError, Reason: reason}); err != nil {
+		w.log.Error("report failed", "job", claim.ID, "error", err)
+	}
 }
 
 // tick 은 실행 중이거나 쉬는 동안에도 접속 시각과 상태를 갱신.
@@ -231,17 +328,6 @@ func (w *Worker) describe(ctx context.Context) {
 		w.status.RunnerVersion = info.Version
 		w.status.LoginExpiresAt = optional(info.LoginExpiresAt)
 		w.snapshot.RunnerVersion, w.snapshot.LoginExpiresAt = info.Version, info.LoginExpiresAt
-	})
-}
-
-// setState 의 reason 은 서버에 보고하는 문구. 한도 초과의 문구는 claude 출력이라 이 머신의 상태에는 남기지 않음.
-func (w *Worker) setState(state api.WorkerState, until time.Time, cause Cause, reason string) {
-	w.update(func() {
-		w.status.State, w.status.Until, w.status.Reason = state, optional(until), reason
-		if cause == CauseRateLimit {
-			reason = "한도 초과"
-		}
-		w.snapshot.State, w.snapshot.Until, w.snapshot.Cause, w.snapshot.Reason = state, until, cause, reason
 	})
 }
 
@@ -295,6 +381,11 @@ func (w *Worker) handle(ctx context.Context, claim *api.Claim) llm.Result {
 	timeoutCtx, cancelTimeout := context.WithTimeout(runCtx, w.cfg.Timeout)
 	result := w.runner.Run(timeoutCtx, claim.Request, nil)
 	cancelTimeout()
+	// 다른 통로가 새 작업을 가져가지 않도록 보고 전에 휴식 시작.
+	if result.Verdict == llm.RateLimited {
+		w.log.Warn("rate limited, resting", "for", w.cfg.RateLimitRest)
+		w.update(func() { w.limit = rest{time.Now().Add(w.cfg.RateLimitRest), result.Reason} })
+	}
 
 	log := w.log.With("job", claim.ID, "caller", claim.Caller, "model", claim.Request.Model, "verdict", result.Verdict,
 		"duration", time.Since(start).Round(time.Millisecond),
@@ -366,9 +457,13 @@ func (w *Worker) report(ctx context.Context, claim *api.Claim, outcome api.Outco
 	}
 }
 
-func (w *Worker) claim(ctx context.Context) (*api.Claim, error) {
+func (w *Worker) claim(ctx context.Context, l lane) (*api.Claim, error) {
 	var claim api.Claim
-	code, err := w.post(ctx, fmt.Sprintf("/v1/worker/claim?wait=%d", int(claimWait.Seconds())), nil, &claim)
+	path := fmt.Sprintf("/v1/worker/claim?wait=%d", int(claimWait.Seconds()))
+	if l == streamLane {
+		path += "&target=worker&stream=true"
+	}
+	code, err := w.post(ctx, path, nil, &claim)
 	if err != nil || code == http.StatusNoContent {
 		return nil, err
 	}
