@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +24,8 @@ type fakeServer struct {
 	chunk func(r *http.Request, c api.Chunk) int
 	// longPoll 이 참이면 stream claim 은 작업이 생길 때까지 대기.
 	longPoll bool
+	// finishing 은 finish 에 응답하기 전에 호출.
+	finishing func(id string)
 
 	mu       sync.Mutex
 	held     string
@@ -75,6 +78,9 @@ func newFakeServer(t *testing.T) *fakeServer {
 	mux.HandleFunc("POST /v1/worker/jobs/{id}/finish", func(rw http.ResponseWriter, r *http.Request) {
 		var body api.Finish
 		json.NewDecoder(r.Body).Decode(&body)
+		if f.finishing != nil {
+			f.finishing(r.PathValue("id"))
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.finished[r.PathValue("id")] = body.Outcome
@@ -265,9 +271,18 @@ func TestStopReturnsOtherLane(t *testing.T) {
 		name   string
 		result llm.Result
 		cause  Cause
+		// reason 은 정지 이유, first 는 정지를 일으킨 작업의 보고.
+		reason string
+		first  api.Outcome
 	}{
-		{"로그아웃이면 둘 다 정지", llm.Result{Verdict: llm.LoggedOut, Reason: "logged out"}, CauseLogin},
-		{"실행부 문제면 둘 다 정지", llm.Result{Verdict: llm.Unavailable, Reason: "no claude"}, CauseRunner},
+		{"로그아웃이면 둘 다 정지", llm.Result{Verdict: llm.LoggedOut, Reason: "logged out"}, CauseLogin,
+			"logged out", api.Outcome{Kind: api.WorkerError, Reason: "logged out"}},
+		{"실행부 문제면 둘 다 정지", llm.Result{Verdict: llm.Unavailable, Reason: "no claude"}, CauseRunner,
+			"no claude", api.Outcome{Kind: api.WorkerError, Reason: "no claude"}},
+		{"과금 가능한 성공은 결과를 성공으로 보고한 뒤 둘 다 정지", llm.Result{Verdict: llm.Succeeded, Output: "hi", Billing: "credits on"}, CauseBilling,
+			"credits on", api.Outcome{Kind: api.Success, Result: "hi"}},
+		{"과금 가능한 일시 오류는 오류를 보고한 뒤 둘 다 정지", llm.Result{Verdict: llm.Transient, Reason: "529", Billing: "credits on"}, CauseBilling,
+			"credits on", api.Outcome{Kind: api.TransientError, Reason: "529"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -286,18 +301,47 @@ func TestStopReturnsOtherLane(t *testing.T) {
 				}))
 			<-running
 			f.async <- asyncJob("a")
-			if err := wait(); err == nil || err.Error() != tt.result.Reason {
+			if err := wait(); err == nil || err.Error() != tt.reason {
 				t.Fatalf("Run() = %v", err)
 			}
 			a, _ := f.outcome("a")
 			s, _ := f.outcome("s")
-			if a.Kind != api.WorkerError || a.Reason != tt.result.Reason || s.Kind != api.WorkerError || s.Reason != "워커 종료" {
+			if a.Kind != tt.first.Kind || a.Reason != tt.first.Reason || a.Result != tt.first.Result || s.Kind != api.WorkerError || s.Reason != "워커 종료" {
 				t.Errorf("outcomes = %+v, %+v", a, s)
 			}
 			if last.State != api.Stopped || last.Cause != tt.cause || last.JobID != "" || last.StreamJobID != "" {
 				t.Errorf("snapshot = %+v", last)
 			}
 		})
+	}
+}
+
+func TestBillingReturnsClaimDuringReport(t *testing.T) {
+	f := newFakeServer(t)
+	f.longPoll = true
+	// 첫 작업의 보고가 끝나기 전, 이미 보낸 stream claim 이 작업을 받는 상황.
+	f.finishing = func(id string) {
+		if id != "a" {
+			return
+		}
+		f.stream <- streamJob("s")
+		eventually(t, "stream 작업의 finish", func() bool { _, ok := f.outcome("s"); return ok })
+	}
+	f.async <- asyncJob("a")
+	var streamRan atomic.Bool
+	_, wait := start(t, Config{Server: f.url}, jobRunner(func(_ context.Context, req api.JobRequest, _ func(string)) llm.Result {
+		if req.Stream {
+			streamRan.Store(true)
+		}
+		return llm.Result{Verdict: llm.Succeeded, Billing: "credits on"}
+	}))
+	if err := wait(); err == nil || err.Error() != "credits on" {
+		t.Fatalf("Run() = %v", err)
+	}
+	a, _ := f.outcome("a")
+	s, _ := f.outcome("s")
+	if a.Kind != api.Success || s.Kind != api.WorkerError || s.Reason != "credits on" || streamRan.Load() {
+		t.Errorf("outcomes = %+v, %+v, stream ran = %v", a, s, streamRan.Load())
 	}
 }
 

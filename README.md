@@ -112,6 +112,11 @@ claude setup-token
 - 계정에서 [사용량 크레딧](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans)을 켜 둔 상태로 구독 한도를 넘긴 경우
 - 토큰 파일에 `ANTHROPIC_API_KEY`를 직접 적은 경우. LLM 머신의 환경 변수에 있는 API 키는 전달되지 않음
 
+구독 한도에서 요금 없이 멈추게 하려면 claude.ai의 Settings > Usage에서 사용량 크레딧 끄기. 워커의 보조 장치(API 키를 쓰면 미적용):
+
+- `claude`의 출력에서 추가 요금이 생겼거나 생길 수 있는 상태를 확인하면 그 작업의 결과를 보고한 뒤 정지. 이유와 해결 방법은 `worker status`와 관리자 화면에 표시. 확인은 요청이 처리된 뒤라 최소 한 건은 청구 가능
+- 묻지 않고 크레딧에 청구될 수 있는 모델은 거절: Fable, `[1m]` 접미사, `default` 별칭
+
 `setup`은 서버 주소, 워커 토큰(서버의 `SQUIDWARD_WORKER_TOKEN` 값), 워커 이름, Claude 토큰을 묻고, 접속을 확인한 뒤 저장. 첫 `start`는 `claude`를 실행할 이미지를 빌드하므로 1분 안팎 소요.
 
 ```sh

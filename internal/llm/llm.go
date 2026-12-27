@@ -31,6 +31,8 @@ type Result struct {
 	Reason           string
 	InputTokens      int
 	OutputTokens     int
+	// Billing 은 추가 요금이 생겼거나 생길 수 있는 이유. Verdict 와 무관하며, 있으면 보고 뒤 워커 정지.
+	Billing string
 }
 
 // Info 의 빈 값은 알 수 없음.
