@@ -15,6 +15,8 @@ import (
 const (
 	chunkInterval = 100 * time.Millisecond
 	chunkTimeout  = 10 * time.Second
+	// chunkRetry 는 실패한 전송의 재시도 간격.
+	chunkRetry = time.Second
 	// flushTimeout 은 finish 를 늦출 수 있는 상한. 못 보낸 조각은 서버가 finish 의 결과로 채움.
 	flushTimeout = 2 * time.Second
 )
@@ -64,6 +66,7 @@ func (w *Worker) startRelay(ctx context.Context, claim *api.Claim, cancelRun con
 
 func (w *Worker) send(ctx context.Context, finished <-chan struct{}, r *relay, claim *api.Claim, cancelRun context.CancelCauseFunc, log *slog.Logger) {
 	have, failed := 0, false
+	interval := chunkInterval
 	// post 는 임대를 잃었으면 false, pending 은 서버에 없는 글이 남았다는 표시.
 	post := func() (pending, ok bool) {
 		text := r.all()
@@ -85,8 +88,10 @@ func (w *Worker) send(ctx context.Context, finished <-chan struct{}, r *relay, c
 				failed = true
 				log.Warn("chunk send failed", "error", err)
 			}
+			interval = chunkRetry
 			return true, true
 		}
+		interval = chunkInterval
 		have = max(0, min(ack.Have, len(text)))
 		return have < len(text), true
 	}
@@ -113,6 +118,6 @@ func (w *Worker) send(ctx context.Context, finished <-chan struct{}, r *relay, c
 		if pending, ok = post(); !ok {
 			return
 		}
-		pause, grown = time.After(chunkInterval), nil
+		pause, grown = time.After(interval), nil
 	}
 }
