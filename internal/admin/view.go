@@ -96,6 +96,8 @@ func workerOf(w store.Worker, now time.Time) workerRow {
 		row.State, row.Level = "실행 중", "ok"
 	case w.State == api.Resting:
 		row.State, row.Level = "한도로 쉼", "warn"
+	case w.State == api.Blocked:
+		row.State, row.Level = "실행 환경 대기", "warn"
 	default:
 		row.State, row.Level = "대기", "ok"
 	}
@@ -104,7 +106,7 @@ func workerOf(w store.Worker, now time.Time) workerRow {
 
 // headline 은 지금 일이 되고 있는지에 대한 한 줄. workers 는 최근 접속 순.
 func headline(workers []workerRow) (text, level string) {
-	var resting *workerRow
+	var resting, blocked *workerRow
 	idle := false
 	for i, w := range workers {
 		if !w.connected || w.state == api.Stopped {
@@ -115,6 +117,8 @@ func headline(workers []workerRow) (text, level string) {
 			return "작업 처리 중", "ok"
 		case api.Resting:
 			resting = &workers[i]
+		case api.Blocked:
+			blocked = &workers[i]
 		default:
 			idle = true
 		}
@@ -124,6 +128,8 @@ func headline(workers []workerRow) (text, level string) {
 		return "처리 가능: 워커가 작업을 기다리는 중", "ok"
 	case resting != nil:
 		return "처리 중단: 한도 초과로 워커가 쉬는 중, " + resting.Until.Relative + " 재개", "warn"
+	case blocked != nil:
+		return "처리 중단: " + blocked.Reason, "warn"
 	case len(workers) == 0:
 		return "처리 불가: 접속한 워커 없음", "bad"
 	case workers[0].state == api.Stopped:

@@ -34,6 +34,8 @@ func (f runnerFunc) Run(ctx context.Context, _ api.JobRequest, _ func(string)) l
 	return f(ctx)
 }
 
+func (f runnerFunc) Prepare(context.Context) error { return nil }
+
 func (f runnerFunc) Describe(context.Context) llm.Info { return llm.Info{Version: "fake 1"} }
 
 func always(r llm.Result) runnerFunc { return func(context.Context) llm.Result { return r } }

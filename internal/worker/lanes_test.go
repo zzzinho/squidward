@@ -121,6 +121,8 @@ func (f jobRunner) Run(ctx context.Context, req api.JobRequest, chunk func(strin
 	return f(ctx, req, chunk)
 }
 
+func (jobRunner) Prepare(context.Context) error { return nil }
+
 func (f jobRunner) Describe(context.Context) llm.Info { return llm.Info{} }
 
 // start 는 워커를 실행하고 종료를 기다리는 함수를 반환.
@@ -309,6 +311,7 @@ func TestSummarize(t *testing.T) {
 		name    string
 		jobs    [lanes]currentJob
 		limit   rest
+		blocked string
 		stopped *stopError
 		state   api.WorkerState
 		until   time.Time
@@ -318,12 +321,14 @@ func TestSummarize(t *testing.T) {
 		{name: "한 통로라도 실행 중이면 running", jobs: running, state: api.Busy},
 		{name: "휴식 기한 안이면 resting", limit: limit, state: api.Resting, until: later, cause: CauseRateLimit},
 		{name: "휴식 중에 남은 실행은 running 이며 휴식 이유 유지", jobs: running, limit: limit, state: api.Busy, until: later, cause: CauseRateLimit},
+		{name: "실행 환경이 없으면 휴식보다 앞서 blocked", limit: limit, blocked: "down", state: api.Blocked, cause: CauseNotReady},
+		{name: "실행 환경이 없어도 남은 실행은 running", jobs: running, blocked: "down", state: api.Busy, cause: CauseNotReady},
 		{name: "지난 휴식은 무시", limit: rest{now, "429"}, state: api.Idle},
 		{name: "정지가 실행과 휴식보다 우선", jobs: running, limit: limit, stopped: login, state: api.Stopped, cause: CauseLogin},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			state, until, cause, _ := summarize(now, tt.jobs, tt.limit, tt.stopped)
+			state, until, cause, _ := summarize(now, tt.jobs, tt.limit, tt.blocked, tt.stopped)
 			if state != tt.state || !until.Equal(tt.until) || cause != tt.cause {
 				t.Errorf("got (%s, %s, %q), want (%s, %s, %q)", state, until, cause, tt.state, tt.until, tt.cause)
 			}

@@ -90,6 +90,8 @@ func (r Runner) Run(ctx context.Context, req api.JobRequest, chunk func(string))
 	return result
 }
 
+func (r Runner) Prepare(context.Context) error { return nil }
+
 // LoggedIn 은 `claude auth status` 의 exit code 0 을 로그인, 1 을 로그아웃으로 판정. 그 밖은 오류.
 func (r Runner) LoggedIn(ctx context.Context) (bool, error) {
 	return r.loggedIn(ctx, os.TempDir())

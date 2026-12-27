@@ -39,6 +39,8 @@ const (
 	CauseLogin     Cause = "login"
 	CauseRunner    Cause = "runner"
 	CauseRateLimit Cause = "rate_limit"
+	// CauseNotReady 는 멈추지 않고 실행 환경을 기다리는 상태.
+	CauseNotReady Cause = "not_ready"
 )
 
 // lane 은 작업을 한 번에 하나씩 처리하는 통로. 오래 걸리는 작업 중에도 stream 작업이 바로 시작되도록 둘로 분리.
@@ -61,15 +63,18 @@ type rest struct {
 	reason string
 }
 
-// summarize 는 두 통로의 상태 하나. 정지, 실행 중, 휴식, 대기 순으로 우선.
+// summarize 는 두 통로의 상태 하나. 정지, 실행 중, 실행 환경 대기, 휴식, 대기 순으로 우선.
 // 휴식 중에 실행이 남아 있으면 running 이면서 휴식의 until 과 reason 을 유지.
-func summarize(now time.Time, jobs [lanes]currentJob, limit rest, stopped *stopError) (state api.WorkerState, until time.Time, cause Cause, reason string) {
+func summarize(now time.Time, jobs [lanes]currentJob, limit rest, blocked string, stopped *stopError) (state api.WorkerState, until time.Time, cause Cause, reason string) {
 	if stopped != nil {
 		return api.Stopped, time.Time{}, stopped.cause, stopped.reason
 	}
 	state = api.Idle
 	if now.Before(limit.until) {
 		state, until, cause, reason = api.Resting, limit.until, CauseRateLimit, limit.reason
+	}
+	if blocked != "" {
+		state, until, cause, reason = api.Blocked, time.Time{}, CauseNotReady, blocked
 	}
 	if jobs != ([lanes]currentJob{}) {
 		state = api.Busy
@@ -128,11 +133,13 @@ type Worker struct {
 	runner llm.Runner
 	log    *slog.Logger
 
-	mu      sync.Mutex
-	jobs    [lanes]currentJob
-	limit   rest
+	mu    sync.Mutex
+	jobs  [lanes]currentJob
+	limit rest
+	// blocked 는 실행 환경이 없는 이유. 비어 있으면 작업을 가져올 수 있음.
+	blocked string
 	stopped *stopError
-	// status, snapshot 의 상태 필드는 위 셋에서 계산.
+	// status, snapshot 의 상태 필드는 위 넷에서 계산.
 	status   api.WorkerStatus
 	snapshot Snapshot
 	observed Snapshot
@@ -161,7 +168,7 @@ func (w *Worker) update(change func()) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	change()
-	state, until, cause, reason := summarize(time.Now(), w.jobs, w.limit, w.stopped)
+	state, until, cause, reason := summarize(time.Now(), w.jobs, w.limit, w.blocked, w.stopped)
 	w.status.State, w.status.Until, w.status.Reason = state, optional(until), reason
 	// 한도 초과의 문구는 claude 출력이라 이 머신의 상태에는 남기지 않음.
 	if cause == CauseRateLimit {
@@ -234,7 +241,7 @@ func (w *Worker) serve(ctx context.Context) error {
 }
 
 func (w *Worker) loop(ctx context.Context, l lane) error {
-	backoff := minBackoff
+	backoff, retry := minBackoff, minBackoff
 	for ctx.Err() == nil {
 		if wait := w.restLeft(); wait > 0 {
 			sleep(ctx, wait)
@@ -242,7 +249,18 @@ func (w *Worker) loop(ctx context.Context, l lane) error {
 			w.announce(ctx)
 			continue
 		}
-		if w.pending() {
+		if err := w.runner.Prepare(ctx); err != nil {
+			if ctx.Err() == nil {
+				if w.block(err.Error()) {
+					w.announce(ctx)
+				}
+				sleep(ctx, retry)
+				retry = min(retry*2, maxBackoff)
+			}
+			continue
+		}
+		retry = minBackoff
+		if w.block("") || w.pending() {
 			w.announce(ctx)
 		}
 		claim, err := w.claim(ctx, l)
@@ -264,17 +282,20 @@ func (w *Worker) loop(ctx context.Context, l lane) error {
 		if claim == nil {
 			continue
 		}
-		// 다른 통로의 휴식 전에 보낸 claim 은 휴식 중에도 작업을 받을 수 있음.
-		var limit rest
+		// 다른 통로의 휴식이나 대기 전에 보낸 claim 은 그 뒤에도 작업을 받을 수 있음.
+		var hold string
 		w.update(func() {
-			if time.Now().Before(w.limit.until) {
-				limit = w.limit
-				return
+			switch {
+			case w.blocked != "":
+				hold = w.blocked
+			case time.Now().Before(w.limit.until):
+				hold = w.limit.reason
+			default:
+				w.jobs[l] = currentJob{claim.ID, time.Now()}
 			}
-			w.jobs[l] = currentJob{claim.ID, time.Now()}
 		})
-		if !limit.until.IsZero() {
-			w.giveBack(ctx, claim, limit.reason)
+		if hold != "" {
+			w.giveBack(ctx, claim, hold)
 			continue
 		}
 		w.announce(ctx)
@@ -287,8 +308,28 @@ func (w *Worker) loop(ctx context.Context, l lane) error {
 			return &stopError{CauseRunner, result.Reason}
 		}
 		w.announce(ctx)
+		if result.Verdict == llm.NotReady {
+			// Prepare 는 성공하는데 실행만 실패하는 경우의 빠른 반복 방지.
+			sleep(ctx, minBackoff)
+		}
 	}
 	return nil
+}
+
+// block 은 실행 환경 대기의 시작과 끝. 바뀌었으면 참.
+func (w *Worker) block(reason string) (changed bool) {
+	w.update(func() {
+		changed = w.blocked != reason
+		w.blocked = reason
+	})
+	switch {
+	case !changed:
+	case reason != "":
+		w.log.Warn("not ready, waiting", "reason", reason)
+	default:
+		w.log.Info("ready again")
+	}
+	return changed
 }
 
 func (w *Worker) restLeft() time.Duration {
@@ -399,6 +440,9 @@ func (w *Worker) handle(ctx context.Context, claim *api.Claim) llm.Result {
 		w.log.Warn("rate limited, resting", "for", w.cfg.RateLimitRest)
 		w.update(func() { w.limit = rest{time.Now().Add(w.cfg.RateLimitRest), result.Reason} })
 	}
+	if result.Verdict == llm.NotReady {
+		w.block(result.Reason)
+	}
 	stopRelay()
 
 	log := w.log.With("job", claim.ID, "caller", claim.Caller, "model", claim.Request.Model, "verdict", result.Verdict,
@@ -430,7 +474,7 @@ func outcomeOf(r llm.Result) api.Outcome {
 		return api.Outcome{Kind: api.Success, Result: r.Output, StructuredOutput: r.StructuredOutput}
 	case llm.TaskFailed:
 		return api.Outcome{Kind: api.TaskError, Reason: r.Reason}
-	case llm.LoggedOut, llm.Unavailable, llm.RateLimited:
+	case llm.LoggedOut, llm.Unavailable, llm.RateLimited, llm.NotReady:
 		return api.Outcome{Kind: api.WorkerError, Reason: r.Reason}
 	default:
 		return api.Outcome{Kind: api.TransientError, Reason: r.Reason}

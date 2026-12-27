@@ -122,7 +122,7 @@ func (s *server) status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch req.State {
-	case api.Idle, api.Busy, api.Resting, api.Stopped:
+	case api.Idle, api.Busy, api.Resting, api.Blocked, api.Stopped:
 	default:
 		writeError(w, http.StatusBadRequest, "unknown worker state")
 		return
