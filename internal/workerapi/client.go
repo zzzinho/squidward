@@ -1,4 +1,4 @@
-// Package workerapi 는 워커 API 의 HTTP 클라이언트. 워커와 작업 세션이 공유.
+// Package workerapi 는 워커 API 의 HTTP 클라이언트.
 package workerapi
 
 import (
@@ -23,9 +23,8 @@ var client = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) er
 
 type Client struct {
 	// Server 는 끝의 "/" 가 없는 주소.
-	Server string
-	Token  string
-	// WorkerID 가 비면 헤더 생략.
+	Server   string
+	Token    string
 	WorkerID string
 }
 
@@ -44,9 +43,7 @@ func (c Client) Post(ctx context.Context, path string, in, out any) (int, error)
 		return 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
-	if c.WorkerID != "" {
-		req.Header.Set(api.WorkerHeader, c.WorkerID)
-	}
+	req.Header.Set(api.WorkerHeader, c.WorkerID)
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err
