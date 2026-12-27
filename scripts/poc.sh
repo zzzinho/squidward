@@ -268,6 +268,11 @@ group_kill() { # d
 	id=$ID
 	wait_child "$w1" || { report d 1 "첫 워커의 claude 자식 관찰 실패"; return; }
 	old=$(db "select lease_token from jobs where id='$id'")
+	# docker 명령이 뜬 뒤 컨테이너가 생기기까지의 간격을 대기.
+	for i in $(seq 100); do
+		[ -n "$(containers_of "$D/sq-w1")" ] && break
+		sleep 0.05
+	done
 	kill -9 "$w1"
 	wait "$w1" 2>/dev/null
 	# 워커가 kill -9 되면 docker 명령과 컨테이너는 남음. 같은 설정의 워커가 시작할 때 정리.
