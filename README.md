@@ -95,6 +95,11 @@ LLM 머신에서 실행. 먼저 Claude 토큰 발급. 브라우저에서 승인�
 claude setup-token
 ```
 
+이 토큰은 API 키가 아니라 Claude 구독의 인증 수단. 작업은 [구독 한도에서 차감](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)되며 API 요금은 없음. 추가 요금이 생기는 경우는 둘.
+
+- 계정에서 [사용량 크레딧](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans)을 켜 둔 상태로 구독 한도를 넘긴 경우
+- 토큰 파일에 `ANTHROPIC_API_KEY`를 직접 적은 경우. LLM 머신의 환경 변수에 있는 API 키는 전달되지 않음
+
 `setup`은 서버 주소, 워커 토큰(서버의 `SQUIDWARD_WORKER_TOKEN` 값), 워커 이름, Claude 토큰을 묻고, 접속을 확인한 뒤 저장. 첫 `start`는 `claude`를 실행할 이미지를 빌드하므로 1분 안팎 소요.
 
 ```sh
