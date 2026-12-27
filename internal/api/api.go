@@ -1,4 +1,4 @@
-// Package api 는 서버, 워커, 작업 세션이 공유하는 요청·응답 타입.
+// Package api 는 서버와 워커가 공유하는 요청·응답 타입.
 package api
 
 import (
@@ -6,26 +6,15 @@ import (
 	"time"
 )
 
-// Target 은 작업을 처리하는 곳. 서로의 작업은 가져가지 않음.
-type Target string
-
-const (
-	TargetWorker Target = "worker"
-	// TargetSession 은 사용자가 열어 둔 Claude Code 세션. Prompt 만 사용.
-	TargetSession Target = "session"
-)
-
 // Caller 는 작업을 등록한 호출 프로그램의 이름. API 키를 발급할 때 정함.
 type Caller string
 
 type JobRequest struct {
-	// 빈 Target 은 TargetWorker.
-	Target     Target          `json:"target,omitempty"`
 	Model      string          `json:"model,omitempty"`
 	System     string          `json:"system,omitempty"`
 	Prompt     string          `json:"prompt"`
 	JSONSchema json.RawMessage `json:"json_schema,omitempty"`
-	// Stream 은 결과를 만드는 대로 중계. TargetWorker 전용.
+	// Stream 은 결과를 만드는 대로 중계.
 	Stream bool `json:"stream,omitempty"`
 }
 
@@ -54,17 +43,6 @@ type Claim struct {
 	Caller     Caller     `json:"caller"`
 	LeaseToken string     `json:"lease_token"`
 	Request    JobRequest `json:"request"`
-}
-
-// CallerBacklog 는 호출자 하나의 대기 작업 수.
-type CallerBacklog struct {
-	Caller Caller `json:"caller"`
-	Count  int    `json:"count"`
-}
-
-// ClaimMiss 는 호출자를 지정한 claim 에 그 호출자의 작업이 없고 다른 대기 작업은 있을 때의 200 응답.
-type ClaimMiss struct {
-	Waiting []CallerBacklog `json:"waiting"`
 }
 
 type Heartbeat struct {

@@ -23,8 +23,8 @@ func seed(b *testing.B, s *Store, done, queued, callers int) {
 		id := fmt.Sprintf("%s-%d", status, i)
 		finished := sql.NullInt64{Int64: now, Valid: status == api.Succeeded}
 		if _, err := tx.Exec(`
-			INSERT INTO jobs (id, caller, request_hash, target, model, system, prompt, status, created_at, queued_at, expires_at, finished_at)
-			VALUES (?, ?, '', 'worker', 'm', '', ?, ?, ?, ?, ?, ?)`,
+			INSERT INTO jobs (id, caller, request_hash, model, system, prompt, status, created_at, queued_at, expires_at, finished_at)
+			VALUES (?, ?, '', 'm', '', ?, ?, ?, ?, ?, ?)`,
 			id, fmt.Sprintf("caller%d", i%callers), "prompt of about a few dozen bytes", status, now, now, now+int64(time.Hour), finished); err != nil {
 			b.Fatal(err)
 		}
@@ -59,7 +59,7 @@ func BenchmarkClaim(b *testing.B) {
 			seed(b, s, size.done, size.queued, size.callers)
 			ctx := context.Background()
 			for b.Loop() {
-				claim, _, err := s.Claim(ctx, api.TargetWorker, false, "", "")
+				claim, _, err := s.Claim(ctx, false, "")
 				if err != nil || claim == nil {
 					b.Fatal(claim, err)
 				}

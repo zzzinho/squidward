@@ -478,7 +478,7 @@ func (w *Worker) claim(ctx context.Context, l lane) (*api.Claim, error) {
 	var claim api.Claim
 	path := fmt.Sprintf("/v1/worker/claim?wait=%d", int(claimWait.Seconds()))
 	if l == streamLane {
-		path += "&target=worker&stream=true"
+		path += "&stream=true"
 	}
 	code, err := w.post(ctx, path, nil, &claim)
 	if err != nil || code == http.StatusNoContent {
