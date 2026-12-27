@@ -71,11 +71,23 @@ func (c *CLI) run(ctx context.Context, o runOptions) error {
 	}
 
 	runner := &claude.Runner{EnvFile: c.Paths.ClaudeEnv(), Install: c.Paths.Install(), Sweep: release != nil, Progress: out}
-	// 두 번째 워커의 컨테이너는 첫 워커의 정리 대상에서 제외.
+	last := func() bool { return true }
 	if release == nil {
-		runner.Install += ".extra"
+		runner.Install = c.Paths.extraInstall()
+		leave, done, err := joinExtras(c.Paths)
+		if err != nil {
+			return err
+		}
+		defer done()
+		last = leave
 	}
 	err = c.work(ctx, o, runner, log, &state, save)
+	// 워커가 끝나면 컨테이너, 중계, 네트워크를 남기지 않음. lock 은 정리 뒤에 풀림.
+	if runner.Docker != "" && last() {
+		if err := runner.Cleanup(context.WithoutCancel(ctx)); err != nil {
+			log.Warn("cleanup failed", "error", err)
+		}
+	}
 	if !o.service {
 		return err
 	}

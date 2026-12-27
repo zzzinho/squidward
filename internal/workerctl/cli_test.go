@@ -2,11 +2,13 @@ package workerctl
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -44,6 +46,12 @@ type world struct {
 	pinged        []string
 	exeID         string
 	release       func()
+	version       string
+	relay         bool
+	cleanErr      error
+	// install 은 마지막으로 만든 Sandbox 의 대상, cleaned 는 정리한 대상.
+	install string
+	cleaned []string
 }
 
 func newWorld(t *testing.T) *world {
@@ -52,7 +60,10 @@ func newWorld(t *testing.T) *world {
 	w.cli = &CLI{
 		Paths:   Paths{Home: dir, Dir: dir, Plist: filepath.Join(dir, "a.plist"), Label: "test"},
 		Service: w,
-		Sandbox: func(string, io.Writer) Sandbox { return w },
+		Sandbox: func(_, install string, _ io.Writer) Sandbox {
+			w.install = install
+			return w
+		},
 		LookPath: func(name string) (string, error) {
 			if w.dockerMissing {
 				return "", errors.New("not found")
@@ -103,7 +114,14 @@ func (w *world) Daemon(context.Context) (string, error) {
 	if w.daemonDown {
 		return "", claude.ErrNoDaemon
 	}
-	return "29.9", nil
+	return cmp.Or(w.version, "29.9"), nil
+}
+
+func (w *world) Relay(context.Context) bool { return w.relay }
+
+func (w *world) Cleanup(context.Context) error {
+	w.cleaned = append(w.cleaned, w.install)
+	return w.cleanErr
 }
 
 func (w *world) HasImage(context.Context) (bool, error) { return !w.imageMissing, nil }
@@ -298,6 +316,7 @@ func TestStartPreflight(t *testing.T) {
 		{"설정이 없으면 setup 안내", func(w *world) { w.dockerMissing = true }, []string{"저장된 설정 없음", "squidward worker setup"}, 0},
 		{"docker 가 없으면 설치 안내", func(w *world) { w.save(saved); w.dockerMissing, w.daemonDown = true, true }, []string{"docker 실행 파일 없음", "--docker"}, 0},
 		{"Docker 가 꺼져 있으면 실행 안내", func(w *world) { w.save(saved); w.daemonDown = true; w.tokenFile("") }, []string{"Docker 에 접속할 수 없음", "Docker 실행 뒤"}, 0},
+		{"오래된 Docker 는 업데이트 안내", func(w *world) { w.save(saved); w.version = "27.5.1" }, []string{"Docker Engine 28.0 이상 필요", "Docker 업데이트"}, 0},
 		{"Claude 토큰이 없으면 발급 안내", func(w *world) { w.save(saved); w.tokenFile(""); w.imageMissing = true }, []string{"Claude 토큰 없음", "claude setup-token", "squidward worker setup"}, 0},
 		{"이미지 빌드에 실패하면 시작하지 않음", func(w *world) {
 			w.save(saved)
@@ -526,5 +545,55 @@ func TestServiceEnvKeepsDockerTarget(t *testing.T) {
 	env := w.cli.serviceEnv()
 	if env["DOCKER_HOST"] != "unix:///d.sock" || env["DOCKER_CONTEXT"] != "colima" || env["SSH_AUTH_SOCK"] != "" {
 		t.Errorf("env = %v", env)
+	}
+}
+
+// stop 은 살아 있는 워커의 것을 두고 남은 컨테이너와 네트워크를 삭제.
+func TestStopCleanup(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(*world)
+		// cleaned 는 정리한 설치. "" 은 첫 워커, ".extra" 는 추가 워커의 것.
+		cleaned []string
+		says    string
+	}{
+		{"실행된 적이 없으면 Docker 를 부르지 않음", func(*world) {}, nil, "실행 중이 아님"},
+		{"정지 뒤 남은 것을 삭제", func(w *world) { w.live(w.running(w.save(saved))) }, []string{"", ".extra"}, "워커 정지"},
+		{"터미널 워커의 것은 둠", func(w *world) {
+			w.live(w.running(w.save(saved)))
+			w.die()
+			w.info = service.Info{}
+			release, err := acquireLock(w.cli.Paths)
+			if err != nil {
+				w.t.Fatal(err)
+			}
+			w.t.Cleanup(release)
+		}, []string{".extra"}, "Ctrl-C"},
+		{"살아 있는 추가 워커의 것은 둠", func(w *world) {
+			w.live(w.running(w.save(saved)))
+			_, done, err := joinExtras(w.cli.Paths)
+			if err != nil {
+				w.t.Fatal(err)
+			}
+			w.t.Cleanup(done)
+		}, []string{""}, "워커 정지"},
+		{"Docker 가 꺼져 있어도 성공하고 사실대로 안내", func(w *world) {
+			w.live(w.running(w.save(saved)))
+			w.cleanErr = claude.ErrNoDaemon
+		}, []string{""}, "확인하지 못함"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newWorld(t)
+			tt.setup(w)
+			text, err := w.command("stop")
+			var want []string
+			for _, suffix := range tt.cleaned {
+				want = append(want, w.cli.Paths.Install()+suffix)
+			}
+			if err != nil || !slices.Equal(w.cleaned, want) || !strings.Contains(text, tt.says) {
+				t.Errorf("stop = %v, cleaned %v, want %v\n%s", err, w.cleaned, want, text)
+			}
+		})
 	}
 }

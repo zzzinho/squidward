@@ -29,6 +29,11 @@ func (p Paths) Lock() string     { return filepath.Join(p.Dir, "worker.lock") }
 func (p Paths) Log() string      { return filepath.Join(p.Dir, "worker.log") }
 func (p Paths) CrashLog() string { return filepath.Join(p.Dir, "crash.log") }
 
+func (p Paths) ExtraLock() string { return filepath.Join(p.Dir, "extra.lock") }
+
+// extraInstall 은 추가 워커의 식별값. 첫 워커의 정리 대상에서 제외.
+func (p Paths) extraInstall() string { return p.Install() + ".extra" }
+
 // ClaudeEnv 는 Claude 토큰 파일.
 func (p Paths) ClaudeEnv() string { return filepath.Join(p.Dir, "claude.env") }
 

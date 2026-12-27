@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zzzinho/squidward/internal/api"
@@ -25,6 +26,7 @@ const (
 	maxOutput           = 8 << 20
 	// --tools "" 만으로는 프롬프트의 @경로가 파일 내용으로 펼쳐짐. 차단용 규칙.
 	denyReads = `{"permissions":{"deny":["Read(//**)","Read(~/**)","Read(**)"]}}`
+	noRelay   = "Claude API 중계 없음"
 )
 
 // Runner 는 작업마다 새 컨테이너에서 claude 를 실행. 호스트에서 직접 실행하는 경로 없음.
@@ -43,6 +45,8 @@ type Runner struct {
 	// mu 는 두 통로의 Prepare 를 직렬화.
 	mu    sync.Mutex
 	swept bool
+	// generation 은 중계를 만든 횟수. 실행 중에 바뀌면 그 실행의 연결은 끊긴 것.
+	generation atomic.Int64
 	// grace 가 0 이면 stopGrace.
 	grace time.Duration
 }
@@ -76,6 +80,7 @@ func (r *Runner) Run(ctx context.Context, req api.JobRequest, chunk func(string)
 	}
 
 	out := &events{chunk: chunk}
+	generation := r.generation.Load()
 	stderr, err := r.container(ctx, io.MultiReader(strings.NewReader(system), strings.NewReader(prompt)), out, command...)
 	if err != nil && ctx.Err() != nil {
 		return llm.Result{Verdict: llm.Transient, Reason: "실행 시간 상한 초과 또는 중단"}
@@ -88,11 +93,15 @@ func (r *Runner) Run(ctx context.Context, req api.JobRequest, chunk func(string)
 
 	m := out.finish()
 	if m == nil && err != nil {
-		if result, ok := r.diagnose(ctx, err, stderr); ok {
+		if result, ok := r.diagnose(ctx, err, stderr, generation); ok {
 			return result
 		}
 	}
 	result, needsAuthCheck := classify(m, stderr, len(req.JSONSchema) > 0)
+	// 중계가 끊긴 실패는 작업 문제가 아니라 시도를 차감하지 않음.
+	if result.Verdict == llm.Transient && ctx.Err() == nil && !r.relayKept(ctx, generation) {
+		return llm.Result{Verdict: llm.NotReady, Reason: noRelay}
+	}
 	if needsAuthCheck {
 		// 확인 자체의 실패는 로그아웃으로 보지 않음.
 		if in, err := r.loggedIn(ctx); err == nil && !in {
@@ -108,7 +117,7 @@ func (r *Runner) Run(ctx context.Context, req api.JobRequest, chunk func(string)
 }
 
 // diagnose 는 claude 의 결과 없이 끝난 실패가 실행 환경의 것인지 판정.
-func (r *Runner) diagnose(ctx context.Context, runErr error, stderr []byte) (llm.Result, bool) {
+func (r *Runner) diagnose(ctx context.Context, runErr error, stderr []byte, generation int64) (llm.Result, bool) {
 	has, err := r.HasImage(ctx)
 	switch {
 	case ctx.Err() != nil:
@@ -117,6 +126,9 @@ func (r *Runner) diagnose(ctx context.Context, runErr error, stderr []byte) (llm
 		return llm.Result{Verdict: llm.NotReady, Reason: ErrNoDaemon.Error()}, true
 	case !has:
 		return llm.Result{Verdict: llm.NotReady, Reason: "Claude 실행 이미지 없음"}, true
+	// 네트워크가 없어도 docker run 은 exit 125. 다음 Prepare 가 다시 만드므로 워커를 멈추지 않음.
+	case !r.relayKept(ctx, generation):
+		return llm.Result{Verdict: llm.NotReady, Reason: noRelay}, true
 	}
 	// 125 는 docker run 자체의 실패, 126 과 127 은 컨테이너에서 명령을 실행하지 못함.
 	var exit *exec.ExitError

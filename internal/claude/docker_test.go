@@ -1,7 +1,7 @@
 package claude
 
 // Docker 가 있어야 하는 테스트. SQUIDWARD_DOCKER_TEST=1 로 실행. 실제 토큰과 API 는 쓰지 않음.
-// 컨테이너가 host.docker.internal 로 이 테스트의 loopback 에 닿는 Docker Desktop 기준.
+// 중계가 host.docker.internal 로 이 테스트의 loopback 에 닿는 Docker Desktop 기준.
 
 import (
 	"bytes"
@@ -134,7 +134,7 @@ func dockerRunner(t *testing.T, apiURL string) *Runner {
 	var progress bytes.Buffer
 	r := &Runner{Docker: docker, EnvFile: envFile, Install: "test-" + strings.ToLower(rand.Text()), Progress: &progress}
 	t.Cleanup(func() {
-		r.sweep(context.Background())
+		r.Cleanup(context.Background())
 		if t.Failed() {
 			t.Log(progress.String())
 		}
@@ -248,7 +248,7 @@ func TestDockerIsolation(t *testing.T) {
 			h.Memory != 1<<30 || h.PidsLimit != 256 {
 			t.Errorf("%+v", c)
 		}
-		if env := strings.Join(c.Config.Env, "\n"); strings.Contains(env, "worker-token") || strings.Contains(env, os.Getenv("HOME")) {
+		if env := strings.Join(c.Config.Env, "\n"); !strings.Contains(env, "HTTPS_PROXY="+proxyURL) || strings.Contains(env, "worker-token") || strings.Contains(env, os.Getenv("HOME")) {
 			t.Errorf("env = %s", env)
 		}
 	})
@@ -380,8 +380,10 @@ func TestDockerSweep(t *testing.T) {
 	create(r.Install, "sleep", "60")
 	create(r.Install, "true")
 	create(other, "sleep", "60")
+	relay := func() string { return dockerCmd(t, "inspect", "--format", "{{.Id}}", r.relayName()) }
+	old := relay()
 
-	if err := r.Prepare(context.Background()); err != nil || len(containers(t, r.Install)) != 2 {
+	if err := r.Prepare(context.Background()); err != nil || len(containers(t, r.Install)) != 2 || relay() != old {
 		t.Fatalf("Sweep 없이 삭제됨: %v %v", containers(t, r.Install), err)
 	}
 	next := &Runner{Docker: r.Docker, Install: r.Install, Sweep: true}
@@ -390,6 +392,9 @@ func TestDockerSweep(t *testing.T) {
 	}
 	if mine, others := containers(t, r.Install), containers(t, other); len(mine) != 0 || len(others) != 1 {
 		t.Errorf("mine = %v, others = %v", mine, others)
+	}
+	if relay() == old {
+		t.Error("이전 실행의 중계가 남음")
 	}
 }
 

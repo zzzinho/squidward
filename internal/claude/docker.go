@@ -116,7 +116,7 @@ func (r *Runner) Build(ctx context.Context) error {
 	return nil
 }
 
-// Prepare 는 Docker 접속과 이미지를 확인하고 없으면 빌드. Sweep 이면 처음 한 번 남은 컨테이너를 삭제.
+// Prepare 는 Docker 접속, 이미지, 중계를 확인하고 없으면 만듦. Sweep 이면 처음 한 번 이전 실행이 남긴 것을 삭제.
 func (r *Runner) Prepare(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -130,26 +130,17 @@ func (r *Runner) Prepare(ctx context.Context) error {
 			return errNoImage
 		}
 	}
-	// 첫 성공 전에는 어떤 작업도 실행되지 않아, 이 시점의 컨테이너는 모두 이전 실행의 것.
+	// 중간에 끊은 생성은 뒤늦게 남을 수 있어, 정리와 중계 생성은 종료 신호에도 끝까지 실행.
+	ctx = context.WithoutCancel(ctx)
+	// 첫 성공 전에는 어떤 작업도 실행되지 않아, 이 시점의 것은 모두 이전 실행의 것.
 	if r.Sweep && !r.swept {
-		if err := r.sweep(ctx); err != nil {
+		if err := r.Cleanup(ctx); err != nil {
 			r.logf("%v: %v", errSweep, err)
 			return errSweep
 		}
 		r.swept = true
 	}
-	return nil
-}
-
-func (r *Runner) sweep(ctx context.Context) error {
-	ids, err := r.control(ctx, "ps", "--all", "--quiet", "--filter", "label="+installLabel+"="+r.Install)
-	if err != nil || ids == "" {
-		return err
-	}
-	left := strings.Fields(ids)
-	r.logf("이전 실행이 남긴 컨테이너 %d개 삭제", len(left))
-	_, err = r.control(ctx, append([]string{"rm", "--force"}, left...)...)
-	return err
+	return r.ensureRelay(ctx)
 }
 
 func (r *Runner) remove(name string) {
@@ -167,8 +158,17 @@ func (r *Runner) container(ctx context.Context, stdin io.Reader, stdout io.Write
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--memory", "1g", "--pids-limit", "256",
 		"--env-file", r.EnvFile, "--env", "CLAUDE_CODE_MAX_RETRIES=" + maxRetries,
-		Image,
+		"--network", r.networkName(),
 	}
+	// Docker 설정의 proxies 와 claude.env 의 값을 모두 덮음. 상위 프록시는 중계만 사용.
+	for _, v := range []string{"https_proxy", "http_proxy", "no_proxy", "all_proxy", "ftp_proxy"} {
+		value := ""
+		if v == "https_proxy" || v == "http_proxy" {
+			value = proxyURL
+		}
+		args = append(args, "--env", v+"="+value, "--env", strings.ToUpper(v)+"="+value)
+	}
+	args = append(args, Image)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

@@ -33,11 +33,14 @@ var errReported = errors.New("reported")
 // Reported 는 더 출력할 것이 없는 오류인지 확인.
 func Reported(err error) bool { return errors.Is(err, errReported) }
 
-// Sandbox 는 사전 점검과 상태 표시에 쓰는 실행 환경 확인. 컨테이너를 띄우지 않음.
+// Sandbox 는 사전 점검, 상태 표시, 정지 뒤 정리에 쓰는 실행 환경. 컨테이너를 띄우지 않음.
 type Sandbox interface {
 	Daemon(context.Context) (version string, err error)
 	HasImage(context.Context) (bool, error)
 	Build(context.Context) error
+	// Relay 와 Cleanup 의 대상은 Sandbox 를 만들 때의 install.
+	Relay(context.Context) bool
+	Cleanup(context.Context) error
 }
 
 // CLI 는 하위 명령이 쓰는 바깥 세계.
@@ -45,8 +48,8 @@ type CLI struct {
 	Paths Paths
 	// Service 가 nil 이면 백그라운드 실행을 지원하지 않는 운영체제.
 	Service service.Manager
-	// Sandbox 의 progress 는 이미지 빌드의 출력.
-	Sandbox  func(docker string, progress io.Writer) Sandbox
+	// Sandbox 의 progress 는 이미지 빌드와 정리의 출력.
+	Sandbox  func(docker, install string, progress io.Writer) Sandbox
 	LookPath func(string) (string, error)
 	Ping     func(ctx context.Context, server, token string) error
 	Getenv   func(string) string
@@ -66,8 +69,8 @@ func New() (*CLI, error) {
 	}
 	c := &CLI{
 		Paths: paths,
-		Sandbox: func(docker string, progress io.Writer) Sandbox {
-			return &claude.Runner{Docker: docker, Progress: progress}
+		Sandbox: func(docker, install string, progress io.Writer) Sandbox {
+			return &claude.Runner{Docker: docker, Install: install, Progress: progress}
 		},
 		LookPath:   lookPath,
 		Ping:       Ping,

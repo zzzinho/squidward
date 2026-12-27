@@ -35,6 +35,7 @@ type facts struct {
 	dockerFound bool
 	dockerErr   error
 	image       bool
+	relay       bool
 	token       claude.Token
 	tokenErr    error
 }
@@ -228,9 +229,10 @@ func (c *CLI) status(ctx context.Context) error {
 	if docker != "" {
 		if path, err := c.LookPath(docker); err == nil {
 			f.dockerFound = true
-			sandbox := c.Sandbox(path, io.Discard)
+			sandbox := c.Sandbox(path, c.Paths.Install(), io.Discard)
 			if dockerVersion, f.dockerErr = sandbox.Daemon(ctx); f.dockerErr == nil {
 				f.image, f.dockerErr = sandbox.HasImage(ctx)
+				f.relay = sandbox.Relay(ctx)
 			}
 		}
 	}
@@ -312,6 +314,16 @@ func (c *CLI) print(f facts, server, dockerVersion string) {
 		docker = "접속 가능 (" + dockerVersion + "), 이미지 없음"
 	}
 	row("Docker", docker)
+
+	relay := "확인 불가"
+	switch {
+	case !f.dockerFound || f.dockerErr != nil:
+	case f.relay:
+		relay = "실행 중"
+	default:
+		relay = "없음"
+	}
+	row("중계", relay)
 
 	token := "없음"
 	switch {

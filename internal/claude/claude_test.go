@@ -57,7 +57,7 @@ func TestClassify(t *testing.T) {
 // fake 는 docker 자리에 세운 셸 스크립트의 하위 명령별 내용. 빈 항목은 정상 동작.
 type fake struct {
 	// run 은 `docker run` 의 내용. auth 는 그중 `claude auth status`.
-	run, auth, version, image, build, ps, rm string
+	run, auth, version, image, build, ps, rm, inspect string
 }
 
 const testToken = "sk-ant-oat01-SECRET"
@@ -83,6 +83,12 @@ build)
 ` + body(f.build, "cat >/dev/null") + `
 ;;
 context) echo ctx ;;
+network) : ;;
+create | start) : ;;
+logs) echo '중계 시작' ;;
+inspect)
+` + body(f.inspect, `cat "$REC/relay"`) + `
+;;
 ps)
 ` + body(f.ps, ":") + `
 ;;
@@ -102,7 +108,13 @@ esac
 		os.WriteFile(envFile, []byte("CLAUDE_CODE_OAUTH_TOKEN="+testToken+"\n"), 0o600)); err != nil {
 		t.Fatal(err)
 	}
-	return &Runner{Docker: docker, EnvFile: envFile, Install: "inst", grace: 2 * time.Second}, rec
+	r = &Runner{Docker: docker, EnvFile: envFile, Install: "inst", grace: 2 * time.Second}
+	// 정상인 중계의 inspect 출력.
+	relay := "true " + relayConfig(defaultAPI) + " bridge " + r.networkName() + "\n"
+	if err := os.WriteFile(filepath.Join(rec, "relay"), []byte(relay), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return r, rec
 }
 
 func read(t *testing.T, path string) string {
@@ -144,6 +156,9 @@ echo '{"type":"result","is_error":false,"result":"ok"}'`})
 		{"system 의 바이트 수를 알림", has(splitSystem, "sh", strconv.Itoa(len("비밀-system")), systemFile, "claude", "-p")},
 		{"stdin 은 system 뒤에 개행을 붙인 슬래시 프롬프트", stdin == "비밀-system\n/context"},
 		{"파일 읽기 차단 옵션 전달", has("--restricted") && has("--settings="+denyReads)},
+		{"작업 네트워크에만 연결", has("--network", "squidward-net-inst") && strings.Count(args, "\n--network\n") == 1},
+		{"프록시는 대·소문자 모두 중계", has("--env", "https_proxy="+proxyURL, "--env", "HTTPS_PROXY="+proxyURL) && has("--env", "http_proxy="+proxyURL, "--env", "HTTP_PROXY="+proxyURL)},
+		{"프록시 예외와 다른 프록시 변수는 비움", has("--env", "no_proxy=", "--env", "NO_PROXY=") && has("--env", "all_proxy=", "--env", "ALL_PROXY=")},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -175,6 +190,9 @@ func TestRunFailures(t *testing.T) {
 		{name: "이미지가 없어지면 다시 갖출 때까지 대기", fake: fake{run: "exit 125", image: ":"}, verdict: llm.NotReady, reason: "이미지 없음"},
 		{name: "Docker 가 정상인데 exit 125 면 워커 사용 불가", fake: fake{run: "echo 'bad line " + testToken + "' >&2; exit 125"}, verdict: llm.Unavailable, reason: "exit 125"},
 		{name: "컨테이너가 메모리 상한에 죽으면 일시 오류", fake: fake{run: "exit 137"}, verdict: llm.Transient},
+		{name: "네트워크가 없어 난 exit 125 는 워커를 멈추지 않음", fake: fake{run: "exit 125", inspect: "exit 1"}, verdict: llm.NotReady, reason: "중계 없음"},
+		{name: "중계가 죽어 난 접속 실패는 시도를 차감하지 않음", fake: fake{run: noStatus, inspect: "echo false x squidward-net-inst"}, verdict: llm.NotReady, reason: "중계 없음"},
+		{name: "중계가 없어도 API 가 답한 오류는 그대로 판정", fake: fake{run: `echo '{"type":"result","is_error":true,"api_error_status":429}'; exit 1`, inspect: "exit 1"}, verdict: llm.RateLimited},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -350,5 +368,86 @@ func TestDescribe(t *testing.T) {
 	}
 	if calls := read(t, filepath.Join(rec, "calls")); calls != "" {
 		t.Errorf("docker 호출: %s", calls)
+	}
+}
+
+func TestPrepareRelay(t *testing.T) {
+	// stale 은 처음 inspect 만 내용이 다르고 만든 뒤에는 정상.
+	healthy := `cat "$REC/relay"`
+	after := func(before string) string {
+		return `if [ -e "$REC/started" ]; then ` + healthy + `; else ` + before + `; fi`
+	}
+	tests := []struct {
+		name string
+		fake fake
+		env  string
+		err  string
+		// creates 는 Prepare 두 번 동안 중계를 만든 횟수.
+		creates int
+		network int
+	}{
+		{name: "정상이면 만들지 않음"},
+		{name: "없으면 네트워크와 중계를 만듦", fake: fake{inspect: after("exit 1")}, creates: 1, network: 1},
+		{name: "죽었으면 다시 만듦", fake: fake{inspect: after("echo false x squidward-net-inst")}, creates: 1, network: 1},
+		{name: "작업 네트워크에서 빠졌으면 다시 만듦", fake: fake{inspect: after("echo true x bridge")}, creates: 1, network: 1},
+		{name: "목적지가 바뀌면 다시 만듦", env: "ANTHROPIC_BASE_URL=http://gw.test:8", creates: 2, network: 2},
+		{name: "오래된 Docker 는 버전을 알림", fake: fake{inspect: "exit 1", version: "echo 27.5.1"}, err: "Docker Engine 28.0 이상 필요"},
+		{name: "해석할 수 없는 목적지", env: "ANTHROPIC_BASE_URL=gw.test", err: "ANTHROPIC_BASE_URL"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, rec := fakeDocker(t, tt.fake)
+			if tt.env != "" {
+				if err := os.WriteFile(r.EnvFile, []byte(tt.env+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				err := r.Prepare(context.Background())
+				if (err == nil) != (tt.err == "") || err != nil && (!strings.Contains(err.Error(), tt.err) || strings.Contains(err.Error(), "gw.test")) {
+					t.Fatalf("Prepare() = %v, want %q", err, tt.err)
+				}
+				os.WriteFile(filepath.Join(rec, "started"), nil, 0o600)
+			}
+			calls := read(t, filepath.Join(rec, "calls"))
+			if strings.Count(calls, "start squidward-relay-inst\n") != tt.creates || strings.Count(calls, "network create --internal") != tt.network {
+				t.Errorf("calls:\n%s", calls)
+			}
+			// 정상일 때의 확인은 이미지와 중계 한 번씩.
+			if tt.creates == 0 && tt.err == "" && strings.Count(calls, "\n") != 4 {
+				t.Errorf("calls:\n%s", calls)
+			}
+			// claude 토큰은 중계에 전달하지 않음.
+			if strings.Contains(calls, testToken) || strings.Contains(calls, "--env-file") {
+				t.Errorf("calls:\n%s", calls)
+			}
+		})
+	}
+}
+
+func TestTarget(t *testing.T) {
+	tests := []struct {
+		name, env, want string
+	}{
+		{"기본은 Claude API", "", defaultAPI},
+		{"빈 값은 기본", "ANTHROPIC_BASE_URL=\n", defaultAPI},
+		{"https 의 기본 포트", "ANTHROPIC_BASE_URL=https://GW.test/v1", "https://gw.test:443"},
+		{"http 와 지정한 포트", "ANTHROPIC_BASE_URL=http://host.docker.internal:18911\n", "http://host.docker.internal:18911"},
+		{"마지막 줄이 유효", "ANTHROPIC_BASE_URL=https://a.test\nANTHROPIC_BASE_URL=https://b.test", "https://b.test:443"},
+		{"주석은 무시", "# ANTHROPIC_BASE_URL=https://a.test", defaultAPI},
+		{"http 도 https 도 아니면 거절", "ANTHROPIC_BASE_URL=ftp://a.test", ""},
+		{"scheme 없는 값은 거절", "ANTHROPIC_BASE_URL=a.test:443", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, _ := fakeDocker(t, fake{})
+			if err := os.WriteFile(r.EnvFile, []byte(tt.env), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := r.target()
+			if got != tt.want || (err != nil) != (tt.want == "") {
+				t.Errorf("target() = %q, %v", got, err)
+			}
+		})
 	}
 }

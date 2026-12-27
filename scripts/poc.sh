@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 실제 서버, 워커, 컨테이너의 claude 를 쓰는 PoC 시나리오. 구독 한도 사용.
 # SQUIDWARD_POC_CLAUDE_ENV 는 Claude 토큰 파일(claude.env 형식). 워커마다 복사해 사용.
-# 이 스크립트가 띄운 프로세스만 PID 로, 컨테이너는 label 로 종료.
+# 이 스크립트가 띄운 프로세스만 PID 로, 컨테이너와 네트워크는 label 로 정리.
 set -u
 
 MODEL=${MODEL:-haiku}
@@ -23,7 +23,7 @@ mkdir -p "$T/pids"
 WORKER_TOKEN=$(openssl rand -hex 24)
 ADMIN_TOKEN=$(openssl rand -hex 24)
 export SQUIDWARD_WORKER_TOKEN=$WORKER_TOKEN SQUIDWARD_ADMIN_TOKEN=$ADMIN_TOKEN
-SCENARIOS="a b c d e f g h i j k l m n o p q r s x y z aa ac ad ae"
+SCENARIOS="a b c d e f g h i j k l m n o p q r s x y z aa ac ad ae af"
 GROUPS_PIDS=()
 
 descendants() {
@@ -50,13 +50,22 @@ unload_services() {
 label_of() { echo "io.github.zzzinho.squidward.worker=$(printf '%s' "$1" | shasum -a 256 | cut -c1-16)"; }
 containers_of() { docker ps --all --quiet --filter "label=$(label_of "$1")"; }
 
-# 이 스크립트의 워커가 남긴 컨테이너만 삭제.
+# 워커의 중계와 네트워크의 ID.
+relay_label_of() { echo "io.github.zzzinho.squidward.relay=$(printf '%s' "$1" | shasum -a 256 | cut -c1-16)"; }
+relays_of() { docker ps --all --quiet --filter "label=$(relay_label_of "$1")"; }
+networks_of() { docker network ls --quiet --filter "label=$(relay_label_of "$1")"; }
+# 남은 작업 컨테이너, 중계, 네트워크의 수.
+left_of() { { containers_of "$1"; relays_of "$1"; networks_of "$1"; } | wc -l | tr -d ' '; }
+
+# 이 스크립트의 워커가 남긴 컨테이너와 네트워크만 삭제.
 remove_containers() {
 	local dir ids
 	for dir in "$T"/*/sq*; do
 		[ -d "$dir" ] || continue
-		ids=$(containers_of "$dir")
+		ids=$(containers_of "$dir"; relays_of "$dir")
 		[ -n "$ids" ] && docker rm --force $ids >/dev/null 2>&1
+		ids=$(networks_of "$dir")
+		[ -n "$ids" ] && docker network rm $ids >/dev/null 2>&1
 	done
 }
 
@@ -633,6 +642,40 @@ group_stream() { # ac, ad, ae
 	report ae $? "재접속 뒤 첫 조각 때의 상태(차감)=$at, 조각 ${n}개, 이은 조각과 결과=$same, 끊긴 스트림의 done=$(grep -c '^event: done' "$D/cut.sse")"
 }
 
+group_onoff() { # af
+	start_server
+	start_worker w
+	local dir=$D/sq-w running up interrupted code killed stopped i
+	submit "$(job 'Reply with exactly the word pong.')"
+	await "$ID"
+	up="$(relays_of "$dir" | wc -l | tr -d ' ') $(networks_of "$dir" | wc -l | tr -d ' ')"
+	kill -INT "$WORKER_PID"
+	wait "$WORKER_PID"
+	code=$?
+	interrupted=$(left_of "$dir")
+
+	start_worker w
+	submit "$(job 'Write a 2000 word story about a lighthouse.')"
+	for i in $(seq 200); do
+		[ -n "$(containers_of "$dir")" ] && break
+		sleep 0.05
+	done
+	kill -9 "$WORKER_PID"
+	wait "$WORKER_PID" 2>/dev/null
+	killed=$(left_of "$dir")
+	if [ "$(uname)" = Darwin ]; then
+		# 서비스를 등록한 적이 없어 stop 은 남은 것만 정리.
+		SQUIDWARD_HOME=$dir "$BIN" worker stop >"$D/stop.out" 2>&1
+		stopped="$? $(left_of "$dir")"
+		cat "$D/stop.out"
+	else
+		stopped="0 0"
+		remove_containers
+	fi
+	[ "$up $code $interrupted $stopped" = "1 1 0 0 0 0" ] && [ "$killed" -ge 2 ]
+	report af $? "실행 중 중계·네트워크=$up, Ctrl-C 뒤 exit=$code 남은 것=$interrupted, kill -9 뒤 남은 것=$killed, stop(exit, 남은 것)=$stopped"
+}
+
 # ---- 실행 ----
 
 START=$(date +%s)
@@ -659,7 +702,7 @@ run_wave() { # 그룹 이름. claude 동시 실행 4개 이하가 되도록 묶�
 run_wave basic schema offline kill
 run_wave model logout tools mention
 run_wave admin service callers keys
-run_wave stream
+run_wave stream onoff
 
 failed=0
 for s in $SCENARIOS; do

@@ -1,6 +1,7 @@
 package workerctl
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -103,9 +104,13 @@ func (c *CLI) preflight(ctx context.Context, docker string, lookErr error) (Conf
 	if lookErr != nil {
 		return cfg, errors.New("docker 실행 파일 없음\n다음: Docker 설치 (https://docs.docker.com/get-docker/) 뒤 `squidward worker start`, 또는 `squidward worker start --docker <경로>`")
 	}
-	sandbox := c.Sandbox(docker, c.Out)
-	if _, err := sandbox.Daemon(ctx); err != nil {
+	sandbox := c.Sandbox(docker, c.Paths.Install(), c.Out)
+	version, err := sandbox.Daemon(ctx)
+	if err != nil {
 		return cfg, fmt.Errorf("%w\n다음: Docker 실행 뒤 `squidward worker start`", err)
+	}
+	if err := claude.CheckVersion(version); err != nil {
+		return cfg, fmt.Errorf("%w\n다음: Docker 업데이트 뒤 `squidward worker start`", err)
 	}
 	token, err := claude.ReadToken(c.Paths.ClaudeEnv())
 	if err != nil {
@@ -204,6 +209,48 @@ func (c *CLI) stop(ctx context.Context) error {
 		c.say("백그라운드 워커 없음. 터미널의 `worker run` 은 Ctrl-C 로 종료")
 	default:
 		c.say("워커가 실행 중이 아님")
+	}
+	return c.cleanup(ctx)
+}
+
+// cleanup 은 강제 종료된 워커가 남긴 컨테이너, 중계, 네트워크를 삭제. 살아 있는 워커의 것은 두고,
+// 확인하지 못해도 정지는 성공.
+func (c *CLI) cleanup(ctx context.Context) error {
+	st, err := readState(c.Paths)
+	// 상태 파일이 없으면 워커가 실행된 적 없음.
+	if err != nil || st == nil {
+		return err
+	}
+	docker, err := c.LookPath(cmp.Or(st.Docker, "docker"))
+	if err != nil {
+		docker, err = c.LookPath("docker")
+	}
+	if err != nil {
+		c.say("남은 컨테이너와 네트워크를 확인하지 못함: docker 실행 파일 없음")
+		return nil
+	}
+	release, err := acquireLock(c.Paths)
+	if err != nil {
+		return err
+	}
+	var installs []string
+	if release != nil {
+		defer release()
+		installs = append(installs, c.Paths.Install())
+	}
+	leave, done, err := joinExtras(c.Paths)
+	if err != nil {
+		return err
+	}
+	defer done()
+	if leave() {
+		installs = append(installs, c.Paths.extraInstall())
+	}
+	for _, install := range installs {
+		if err := c.Sandbox(docker, install, c.Out).Cleanup(ctx); err != nil {
+			c.say("남은 컨테이너와 네트워크를 확인하지 못함. Docker 실행 뒤 `squidward worker stop` 다시 실행\n  %v", err)
+			break
+		}
 	}
 	return nil
 }

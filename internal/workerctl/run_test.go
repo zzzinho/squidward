@@ -18,10 +18,12 @@ import (
 
 // fakeDocker 는 컨테이너를 만들지 않고 claude 의 출력을 내는 docker.
 const fakeDocker = `#!/bin/sh
+printf '%s\n' "$*" >>"$0.calls"
 case "$1" in
 version) echo 29.9 ;;
 image) echo abc123 ;;
 ps) : ;;
+logs) echo '중계 시작' ;;
 run) cat >/dev/null; echo '{"type":"result","is_error":false,"result":"RESULT-TEXT"}' ;;
 esac
 `
@@ -96,6 +98,12 @@ func TestRunCommand(t *testing.T) {
 			}
 			if state.State != api.Stopped || state.Cause != tt.cause || job.Status != tt.job || locked(w.cli.Paths) {
 				t.Errorf("state = %+v, job = %s", state, job.Status)
+			}
+			// 끝날 때의 정리. docker 가 없으면 부를 것도 없음.
+			calls, _ := os.ReadFile(bin + ".calls")
+			last := "network ls --quiet --filter label=io.github.zzzinho.squidward.relay=" + w.cli.Paths.Install() + "\n"
+			if tt.docker && !strings.HasSuffix(string(calls), last) {
+				t.Errorf("정리하지 않음:\n%s", calls)
 			}
 			for _, path := range []string{w.cli.Paths.State(), w.cli.Paths.Log()} {
 				b, _ := os.ReadFile(path)
