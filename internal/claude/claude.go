@@ -265,7 +265,7 @@ func classify(m *message, stderr []byte, wantSchema bool) (result llm.Result, ne
 	case 400, 404, 413:
 		result.Verdict = llm.TaskFailed
 	case 401:
-		result.Verdict, result.Reason = llm.LoggedOut, "로그인 필요: API 가 401 응답"
+		result.Verdict, result.Reason = llm.LoggedOut, "Claude 토큰 확인 필요: API 가 401 응답"
 	case 429:
 		result.Verdict = llm.RateLimited
 	default:

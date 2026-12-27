@@ -25,7 +25,7 @@ const (
 
 	// statusInterval 은 long poll 과 같은 간격. store.WorkerTimeout 보다 짧아야 함.
 	statusInterval = 30 * time.Second
-	// describeInterval 은 로그인 만료 시각을 다시 읽는 간격.
+	// describeInterval 은 토큰의 예상 만료 시각을 다시 읽는 간격.
 	describeInterval = 10 * time.Minute
 	statusTimeout    = 10 * time.Second
 )
