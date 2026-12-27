@@ -25,6 +25,8 @@ type JobRequest struct {
 	System     string          `json:"system,omitempty"`
 	Prompt     string          `json:"prompt"`
 	JSONSchema json.RawMessage `json:"json_schema,omitempty"`
+	// Stream 은 결과를 만드는 대로 중계. TargetWorker 전용.
+	Stream bool `json:"stream,omitempty"`
 }
 
 type Created struct {
@@ -69,6 +71,19 @@ type Heartbeat struct {
 	LeaseToken string `json:"lease_token"`
 }
 
+// Chunk 는 실행 중인 stream 작업의 결과 조각. Offset 은 이번 시도의 결과에서 Text 가 시작하는 바이트 위치.
+type Chunk struct {
+	LeaseToken string `json:"lease_token"`
+	Offset     int    `json:"offset"`
+	Text       string `json:"text"`
+}
+
+// ChunkAck 의 Have 는 서버가 이번 시도에서 이어 가진 바이트 수. 워커는 다음 조각을 Have 부터 전송.
+// 서버가 다시 시작해 조각을 잃으면 0 이 되어 처음부터 다시 채워짐.
+type ChunkAck struct {
+	Have int `json:"have"`
+}
+
 type OutcomeKind string
 
 const (
@@ -89,6 +104,19 @@ type Outcome struct {
 	Reason           string          `json:"reason,omitempty"`
 	InputTokens      int             `json:"input_tokens,omitempty"`
 	OutputTokens     int             `json:"output_tokens,omitempty"`
+}
+
+// 결과를 중계하는 SSE 이벤트의 이름.
+// 마지막 EventReset(없으면 처음)부터 EventDone 까지의 EventDelta 를 이으면 성공한 작업의 result 와 같음.
+const (
+	EventJob   = "job"   // Created. 항상 첫 이벤트
+	EventDelta = "delta" // Delta
+	EventReset = "reset" // {}. 다시 실행하므로 앞 조각은 버려야 함
+	EventDone  = "done"  // Job. 항상 마지막 이벤트
+)
+
+type Delta struct {
+	Text string `json:"text"`
 }
 
 // WorkerHeader 는 워커 API 요청에 워커 ID 를 싣는 헤더.
