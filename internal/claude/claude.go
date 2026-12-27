@@ -81,9 +81,14 @@ func (r *Runner) Run(ctx context.Context, req api.JobRequest, chunk func(string)
 
 	out := &events{chunk: chunk}
 	generation := r.generation.Load()
-	stderr, err := r.container(ctx, io.MultiReader(strings.NewReader(system), strings.NewReader(prompt)), out, command...)
+	runCtx, relayLost := r.watchRelay(ctx, generation)
+	stderr, err := r.container(runCtx, io.MultiReader(strings.NewReader(system), strings.NewReader(prompt)), out, command...)
+	lost := relayLost()
 	if err != nil && ctx.Err() != nil {
 		return llm.Result{Verdict: llm.Transient, Reason: "실행 시간 상한 초과 또는 중단"}
+	}
+	if err != nil && lost {
+		return llm.Result{Verdict: llm.NotReady, Reason: noRelay}
 	}
 	var notStarted *startError
 	if errors.As(err, &notStarted) {

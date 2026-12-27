@@ -469,9 +469,9 @@ group_service() { # o, p, q, r, s
 	again=$(svc stop 2>&1)
 	local again_code=$?
 	local remaining
-	remaining=$(containers_of "$D/sq" | wc -l | tr -d ' ')
+	remaining=$(left_of "$D/sq")
 	[ "$stop_code $loaded $alive $again_code $returned $remaining" = "0 no no 0 queued 0 0" ] && [ ! -e "$D/sq/$SVC_LABEL.plist" ] && grep -q '실행 중이 아님' <<<"$again"
-	report q $? "실행 중 stop=$stop_code, 작업(상태 차감)=$returned, 등록=$loaded, 프로세스=$alive, 남은 컨테이너=$remaining, plist=$([ -e "$D/sq/$SVC_LABEL.plist" ] && echo 남음 || echo 없음), 다시 stop=$again_code '$again'"
+	report q $? "실행 중 stop=$stop_code, 작업(상태 차감)=$returned, 등록=$loaded, 프로세스=$alive, 남은 컨테이너·중계·네트워크=$remaining, plist=$([ -e "$D/sq/$SVC_LABEL.plist" ] && echo 남음 || echo 없음), 다시 stop=$again_code '$again'"
 
 	mv "$D/sq/claude.env" "$D/claude.env.saved"
 	local out

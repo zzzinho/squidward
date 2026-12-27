@@ -150,6 +150,7 @@ echo '{"type":"result","is_error":false,"result":"ok"}'`})
 		{"호스트 폴더 연결 없음", !has("-v") && !has("--volume") && !has("--mount") && !strings.Contains(args, "\n--volume=") && !strings.Contains(args, "\n--mount=")},
 		{"토큰은 파일 경로로만 전달", has("--env-file", r.EnvFile) && !strings.Contains(args, testToken) && !strings.Contains(env, testToken)},
 		{"재시도 횟수는 낮춰서 전달", has("--env", "CLAUDE_CODE_MAX_RETRIES=2")},
+		{"사용 통계 같은 부가 통신은 끔", has("--env", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")},
 		{"docker 에는 호스트의 비밀 환경 변수를 주지 않음", !strings.Contains(env, "leak-")},
 		{"docker 접속 환경 변수는 전달", strings.Contains(env, "DOCKER_HOST=unix:///x.sock\n")},
 		{"system 은 인자에 없음", !strings.Contains(args, "비밀-system")},

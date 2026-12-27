@@ -158,6 +158,7 @@ func (r *Runner) container(ctx context.Context, stdin io.Reader, stdout io.Write
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--memory", "1g", "--pids-limit", "256",
 		"--env-file", r.EnvFile, "--env", "CLAUDE_CODE_MAX_RETRIES=" + maxRetries,
+		"--env", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
 		"--network", r.networkName(),
 	}
 	// Docker 설정의 proxies 와 claude.env 의 값을 모두 덮음. 상위 프록시는 중계만 사용.

@@ -216,7 +216,7 @@ LLM 머신
 
 - 읽기 전용 파일 시스템, 쓰기는 메모리(tmpfs)에만, root 아닌 사용자, 권한(capability) 모두 제거, 메모리 1GB와 프로세스 256개 상한
 - 네트워크는 중계로만 연결(아래 **네트워크 제한**)
-- 전달하는 것은 요청 내용과 Claude 토큰, `CLAUDE_CODE_MAX_RETRIES`, 중계를 가리키는 프록시 환경 변수뿐. 워커 토큰과 호스트의 환경 변수는 전달하지 않음
+- 전달하는 것은 요청 내용과 Claude 토큰, `CLAUDE_CODE_MAX_RETRIES`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, 중계를 가리키는 프록시 환경 변수뿐. 워커 토큰과 호스트의 환경 변수는 전달하지 않음
 - 작업이 끝나면 삭제. 다음 작업에 남는 것 없음
 - 중단할 때는 컨테이너를 이름으로 삭제. `docker run`만 강제 종료하면 컨테이너는 계속 실행됨 [측정]. 워커가 시작할 때 이전 실행이 남긴 컨테이너도 정리
 
@@ -225,8 +225,10 @@ LLM 머신
 - 작업 컨테이너는 설치마다 하나인 `--internal` 네트워크에만 연결. `gateway_mode_ipv4=isolated`로 게이트웨이 주소도 없앰. 이 옵션이 없으면 Linux에서 게이트웨이 주소로 호스트에 닿을 가능성 [가정]. 필요 버전은 Docker Engine 28.0 이상 [문서](https://docs.docker.com/engine/release-notes/28/). 그보다 옛 버전이면 `start`가 이유를 알리고 시작하지 않음. IPv6은 끔
 - 밖으로 나가는 길은 같은 설치의 중계 컨테이너 하나. 작업 네트워크와 Docker 기본 네트워크에 함께 연결. 실행 이미지의 Node로 짧은 스크립트를 실행하고, 작업 컨테이너와 같은 제한에 메모리 128MB, 프로세스 64개 상한. Claude 토큰 파일은 전달하지 않음. 작업 네트워크에서만 접속을 받음
 - 통과시키는 목적지는 `api.anthropic.com:443` 하나. 토큰 파일에 `ANTHROPIC_BASE_URL`이 있으면 그 host:port로 대체. https 목적지는 CONNECT, http 목적지는 절대 URL 요청만 통과. `claude`는 http 주소에 CONNECT가 아니라 절대 URL 요청을 보냄 [측정]. 나머지는 403과 중계 로그 한 줄
+- `claude`가 요청 처리와 별개로 보내는 통신(사용 통계, 오류 보고, 업데이트 확인 등)은 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`으로 끔 [문서](https://code.claude.com/docs/en/data-usage)
 - Docker 설정(`~/.docker/config.json`)의 `proxies`는 Docker가 중계 컨테이너에 넣은 값 [문서](https://docs.docker.com/engine/cli/proxy/)을 중계가 상위 프록시로 사용. `http://` 프록시만 지원하고 Basic 인증과 `noProxy` 적용. 작업 컨테이너의 프록시 변수는 대·소문자 모두 덮어씀. 바꾼 설정은 워커를 다시 시작해야 반영
 - 작업을 가져오기 전마다 중계를 확인(정상이면 `docker inspect` 한 번). 없거나 죽었거나 목적지가 바뀌었으면 다시 만듦
+- 실행 중에는 5초마다 확인하고, 잇달아 두 번 없으면 실행을 중단하고 작업 반납. 연결이 끊긴 `claude`가 스스로 실패를 확정하기까지 40초에서 80초 이상 걸림 [측정]
 - 워커가 끝나면 작업 컨테이너, 중계, 네트워크를 모두 삭제. 강제 종료된 워커가 남긴 것은 `worker stop`이나 다음 시작이 삭제
 - 첫 조각까지의 지연 증가는 측정 오차 안(가짜 API, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, 10회 중앙값 2벌: 제한 전 159·190ms, 제한 후 163·183ms) [측정]. 작업을 가져오기 전의 확인은 20~30ms 증가 [측정]
 - 확인한 것: 작업 컨테이너에서 호스트 loopback(이름과 IP), 인터넷 직접 접속, 외부 이름 해석, 허용하지 않은 CONNECT가 모두 실패 [측정]. macOS의 Docker Desktop 29.10.2, 가짜 API 기준. Linux는 미확인
@@ -253,9 +255,8 @@ claude -p --safe-mode --restricted --tools "" --strict-mcp-config \
 
 - LLM 머신에 Docker 28.0 이상 필요
 - 워커가 떠 있는 동안 중계 컨테이너 하나가 상주
-- 작업 중에 중계가 사라지면 그 작업의 사용량은 버려짐. `claude`가 접속 실패를 확정하기까지 수십 초 [측정]
+- 작업 중에 중계가 사라지면 그 작업의 사용량은 버려짐
 - 중계는 허용 목적지의 호스트 이름만 확인하고 TLS 안의 내용은 보지 않음. API로 나가는 내용의 제한은 아님
-- `ANTHROPIC_BASE_URL`을 지정하면 `claude`가 보내는 `api.anthropic.com`의 부가 요청은 거절 [측정]
 - 작업마다 컨테이너를 만드는 시간. 켜 둔 컨테이너를 재사용할 때보다 첫 조각이 약 0.17초 늦음(가짜 API, 6회 중앙값 1.10초와 0.93초) [측정]. 작업 사이의 분리를 위한 비용
 - 모델에 컨테이너의 작업 경로, Linux 커널 버전, UTC 날짜가 전달됨. 요청의 맥락에 섞이는 문구이지만 LLM 머신의 정보는 아님
 - 실제 토큰으로 처리하는 전 과정은 미확인. 위의 컨테이너 측정은 가짜 API와 가짜 토큰 사용

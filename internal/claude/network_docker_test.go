@@ -219,9 +219,8 @@ func TestDockerRelayLost(t *testing.T) {
 		start := time.Now()
 		dockerCmd(t, "rm", "--force", r.relayName())
 		got := <-done
-		t.Logf("%s 뒤 %+v", time.Since(start).Round(time.Millisecond), got)
-		if got.Verdict != llm.NotReady {
-			t.Errorf("got %+v", got)
+		if took := time.Since(start); got.Verdict != llm.NotReady || took > 20*time.Second {
+			t.Errorf("%s 뒤 %+v", took.Round(time.Millisecond), got)
 		}
 		close(f.hold)
 		recover(t)

@@ -27,6 +27,8 @@ const (
 	proxyURL   = "http://" + relayAlias + ":3128"
 	relayReady = "중계 시작"
 	defaultAPI = "https://api.anthropic.com:443"
+	// relayCheck 는 실행 중에 중계를 확인하는 간격.
+	relayCheck = 5 * time.Second
 	// minDocker 부터 gateway_mode_ipv4=isolated 지원.
 	// https://docs.docker.com/engine/release-notes/28/
 	minDocker = 28
@@ -103,6 +105,36 @@ func (r *Runner) Relay(ctx context.Context) bool {
 // relayKept 는 generation 이후 중계가 그대로인지 확인. 다른 통로가 이미 다시 만든 것도 끊긴 것.
 func (r *Runner) relayKept(ctx context.Context, generation int64) bool {
 	return r.Relay(ctx) && r.generation.Load() == generation
+}
+
+// watchRelay 의 ctx 는 중계를 잇달아 두 번 확인하지 못하면 끝남. stop 은 감시를 끝내고 그 여부를 반환.
+// 연결이 끊긴 claude 는 다시 시도하기까지 1분 넘게 기다리기도 해, 스스로 실패할 때까지 두지 않음.
+func (r *Runner) watchRelay(ctx context.Context, generation int64) (watched context.Context, stop func() (lost bool)) {
+	watched, cancel := context.WithCancel(ctx)
+	done := make(chan bool, 1)
+	go func() {
+		ticker := time.NewTicker(relayCheck)
+		defer ticker.Stop()
+		for missed := 0; missed < 2; {
+			select {
+			case <-watched.Done():
+				done <- false
+				return
+			case <-ticker.C:
+			}
+			if r.relayKept(watched, generation) {
+				missed = 0
+			} else if watched.Err() == nil {
+				missed++
+			}
+		}
+		done <- true
+		cancel()
+	}()
+	return watched, func() bool {
+		cancel()
+		return <-done
+	}
 }
 
 // ensureRelay 는 정상이면 docker 호출 한 번. 아니면 네트워크를 갖추고 중계를 새로 만듦.
