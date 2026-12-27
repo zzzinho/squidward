@@ -37,9 +37,15 @@ func (s *Server) consume(ctx context.Context, stream bool) {
 	slots := make(chan struct{}, s.concurrency)
 	for {
 		select {
-		case <-ctx.Done():
-			return
 		case slots <- struct{}{}:
+		default:
+			s.upstream.setFull(stream, true)
+			select {
+			case <-ctx.Done():
+				return
+			case slots <- struct{}{}:
+			}
+			s.upstream.setFull(stream, false)
 		}
 		// 빈 자리와 종료가 동시에 준비되면 select 가 자리를 고를 수 있음.
 		if ctx.Err() != nil {

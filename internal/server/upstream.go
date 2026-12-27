@@ -31,7 +31,9 @@ type upstream struct {
 	next  time.Time
 	// probing 은 한 통로가 시험 작업을 가져오거나 실행 중. probeClaimed 는 작업을 실제로 가져옴.
 	probing, probeClaimed bool
-	authFailedAt          time.Time
+	// full 은 stream 별로 API 의 빈 자리가 없음. 이 통로는 시험할 작업을 가져갈 수 없음.
+	full         map[bool]bool
+	authFailedAt time.Time
 }
 
 // admit 는 API 가 작업을 하나 가져와도 되는지. probe 이면 claimed, done 이나 abandon 으로 끝내야 함.
@@ -55,6 +57,12 @@ func (u *upstream) abandon(probe bool) {
 	if probe {
 		u.probing = false
 	}
+}
+
+func (u *upstream) setFull(stream, full bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.full[stream] = full
 }
 
 func (u *upstream) claimed(probe bool) {
@@ -95,10 +103,11 @@ func (u *upstream) done(probe bool, verdict llm.Verdict) (changed bool) {
 }
 
 // workersAllowed 는 워커에 배정해도 되는지. 시험할 때가 되면 시험이 작업 하나를 먼저 가져갈 때까지 거절.
-func (u *upstream) workersAllowed() bool {
+// API 에 빈 자리가 없는 통로는 시험이 가져갈 수 없으므로 거절하지 않음.
+func (u *upstream) workersAllowed(stream bool) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return u.local && (u.probeClaimed || time.Now().Before(u.next))
+	return u.local && (u.probeClaimed || u.full[stream] || time.Now().Before(u.next))
 }
 
 func (u *upstream) state() APIState {

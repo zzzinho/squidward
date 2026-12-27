@@ -69,7 +69,7 @@ func New(st *store.Store, cfg Config, log *slog.Logger) (*Server, error) {
 		if cfg.Concurrency <= 0 || cfg.Recheck <= 0 {
 			return nil, errors.New("api concurrency and recheck interval must be positive")
 		}
-		s.upstream = &upstream{recheck: cfg.Recheck}
+		s.upstream = &upstream{recheck: cfg.Recheck, full: map[bool]bool{}}
 		s.wake = map[bool]chan struct{}{true: make(chan struct{}, 1), false: make(chan struct{}, 1)}
 	}
 	mux := http.NewServeMux()
@@ -243,7 +243,7 @@ func (s *Server) claim(w http.ResponseWriter, r *http.Request) {
 			return true, nil
 		}
 		// API 가 처리하는 동안에는 작업이 없는 것과 같음.
-		if s.upstream != nil && !s.upstream.workersAllowed() {
+		if s.upstream != nil && !s.upstream.workersAllowed(stream) {
 			return false, nil
 		}
 		var err error

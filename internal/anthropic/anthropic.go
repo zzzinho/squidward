@@ -117,7 +117,7 @@ func (r *Runner) Run(ctx context.Context, req api.JobRequest, chunk func(string)
 
 	var result llm.Result
 	if err != nil {
-		result = r.classify(err)
+		result = r.classify(err, req)
 	} else {
 		result = conclude(message, wantSchema)
 	}
@@ -161,7 +161,7 @@ func conclude(m sdk.Message, wantSchema bool) llm.Result {
 }
 
 // classify 의 Reason 은 호출자에게 보이므로 API 키와 접속 주소를 넣지 않음.
-func (r *Runner) classify(err error) llm.Result {
+func (r *Runner) classify(err error, req api.JobRequest) llm.Result {
 	var apierr *sdk.Error
 	if !errors.As(err, &apierr) {
 		return llm.Result{Verdict: llm.Transient, Reason: "Claude API 연결 실패 또는 응답 끊김"}
@@ -174,8 +174,10 @@ func (r *Runner) classify(err error) llm.Result {
 	if status == http.StatusOK {
 		reason = "Claude API 오류: " + message
 	}
+	// 오류 문구에는 모델 이름과 schema 가 되돌아올 수 있음. 요청에 적힌 문구는 소진의 근거가 아님.
+	echoed := strings.ToLower(req.Model + "\n" + string(req.JSONSchema))
 	for _, phrase := range exhausted {
-		if strings.Contains(lower, phrase) {
+		if strings.Contains(lower, phrase) && !strings.Contains(echoed, phrase) {
 			return llm.Result{Verdict: llm.RateLimited, Reason: reason}
 		}
 	}

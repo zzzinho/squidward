@@ -367,6 +367,29 @@ func TestAPIProbesOneJob(t *testing.T) {
 	}
 }
 
+// 전환 전에 시작한 호출이 자리를 모두 차지하면 시험할 작업을 가져갈 수 없음. 그동안에도 워커는 처리.
+func TestAPIFullDoesNotHoldWorkers(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	l := newAPILive(t, hang(release))
+	for range 4 {
+		l.submit(asyncJob)
+	}
+	eventually(t, "4 calls", func() bool { return l.srvAPI.count() == 4 })
+	l.srvAPI.set(refuse(lowCredit))
+	l.released(l.submit(streamJob))
+	if code, resp := l.f.do("POST", "/v1/worker/claim?stream=true", "worker", "", ""); code != 200 {
+		t.Fatalf("stream claim: %d %s", code, resp)
+	}
+
+	time.Sleep(recheck)
+	id := l.submit(asyncJob)
+	eventually(t, "worker claim", func() bool {
+		c := l.claimNow()
+		return c != nil && c.ID == id
+	})
+}
+
 func TestAPIAuthFailureShown(t *testing.T) {
 	l := newAPILive(t, refuse(badKey))
 	l.submit(asyncJob)

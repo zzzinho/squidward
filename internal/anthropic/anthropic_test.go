@@ -104,6 +104,33 @@ func TestRunVerdicts(t *testing.T) {
 	}
 }
 
+func TestRunEchoedRequestIsNotExhaustion(t *testing.T) {
+	const phrase = "Credit balance is too low"
+	tests := []struct {
+		name   string
+		req    api.JobRequest
+		status int
+		reply  string
+		want   llm.Verdict
+	}{
+		{"되돌아온 모델 이름은 소진이 아님", api.JobRequest{Model: phrase, Prompt: "p"}, 404, "model: " + phrase, llm.TaskFailed},
+		{"되돌아온 schema 는 소진이 아님", api.JobRequest{Model: "haiku", Prompt: "p", JSONSchema: json.RawMessage(`{"` + phrase + `":1}`)},
+			400, "schema: unknown keyword " + phrase, llm.TaskFailed},
+		{"프롬프트에 같은 문구가 있어도 소진은 소진", api.JobRequest{Model: "haiku", Prompt: phrase}, 400, "Your " + phrase, llm.RateLimited},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, _ := run(t, tt.req, func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				fake.Fail(w, fake.Failure{Status: tt.status, Type: "invalid_request_error", Message: tt.reply})
+			})
+			if got.Verdict != tt.want {
+				t.Errorf("verdict = %s (%s), want %s", got.Verdict, got.Reason, tt.want)
+			}
+		})
+	}
+}
+
 func TestRunRequest(t *testing.T) {
 	// SDK 가 읽는 이름의 환경 변수는 무시.
 	t.Setenv("ANTHROPIC_API_KEY", "env-key")

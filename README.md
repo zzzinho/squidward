@@ -238,6 +238,7 @@ export SQUIDWARD_ANTHROPIC_API_KEY=<API 키>
 - 워커 없이 API만 쓰려면 `SQUIDWARD_WORKER_TOKEN` 생략. 이때 크레딧이 떨어지면 작업은 큐에서 대기하다 만료
 - 동시 처리는 스트리밍과 비동기 각각 8개(`--api-concurrency`)
 - 모델 `haiku`, `sonnet`, `opus`, `fable`은 `claude-haiku-5-5`, `claude-sonnet-5-6`, `claude-opus-5-6`, `claude-fable-5-2`. 그 밖의 이름은 API에 그대로 전달
+- `fable`은 크레딧이 있을 때만 성공. 크레딧이 떨어진 동안에는 구독 워커가 [추가 요금 방지](#2-워커)를 위해 거절하므로 바로 실패. 계속 처리돼야 하는 작업에는 `opus` 등 다른 모델 사용
 - `max_tokens`는 모델의 최대 출력(위 네 모델 128K, 그 밖 64K). 잘리거나 거절된 답은 작업 실패
 - `json_schema`는 [structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules)로 전달. `additionalProperties`가 없는 객체에는 `false`를 추가. 지원하지 않는 schema는 작업 실패. 두 경로 모두 `structured_output`이 결과 값이고 조각 없이 끝에 전달. `result`는 API에서는 `structured_output`과 같은 JSON 문자열, 워커에서는 `claude`가 낸 글
 - 워커의 `claude -p`와 effort, thinking 등의 기본값이 달라 같은 요청의 답이 다를 수 있음
