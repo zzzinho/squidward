@@ -17,9 +17,22 @@ import (
 	"github.com/zzzinho/squidward/internal/store"
 )
 
+// withoutStreamJobs 는 stream 통로에 배정할 작업이 없는 상황. 실제 서버의 claim 은 long poll.
+func withoutStreamJobs(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("stream") == "true" {
+			<-r.Context().Done()
+			return
+		}
+		next.ServeHTTP(rw, r)
+	})
+}
+
 type runnerFunc func(context.Context) llm.Result
 
-func (f runnerFunc) Run(ctx context.Context, _ api.JobRequest) llm.Result { return f(ctx) }
+func (f runnerFunc) Run(ctx context.Context, _ api.JobRequest, _ func(string)) llm.Result {
+	return f(ctx)
+}
 
 func (f runnerFunc) Describe(context.Context) llm.Info { return llm.Info{Version: "fake 1"} }
 
@@ -81,7 +94,7 @@ func TestRun(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			srv := httptest.NewServer(handler)
+			srv := httptest.NewServer(withoutStreamJobs(handler))
 			defer srv.Close()
 			id, err := st.Create(context.Background(), "blog", api.JobRequest{Model: "m", Prompt: "p"}, "")
 			if err != nil {
@@ -131,7 +144,7 @@ func TestRunReports(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			srv := httptest.NewServer(handler)
+			srv := httptest.NewServer(withoutStreamJobs(handler))
 			defer srv.Close()
 			id, err := st.Create(context.Background(), "blog", api.JobRequest{Model: "m", Prompt: "p"}, "")
 			if err != nil {

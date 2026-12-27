@@ -136,7 +136,8 @@ func workerProblems(f facts) []problem {
 		return []problem{{reason: "워커가 시작 또는 종료 중", fix: "squidward worker status"}}
 	case f.alive:
 		var problems []problem
-		if st.State == api.Resting {
+		// 남은 작업을 실행하는 동안의 휴식도 새 작업은 가져오지 않음.
+		if !st.Until.IsZero() {
 			problems = append(problems, problem{reason: "한도 초과로 휴식 중, " + st.Until.Format("15:04") + " 까지"})
 		}
 		if !st.Connected && f.ping == nil {
@@ -248,11 +249,23 @@ func (c *CLI) print(f facts, server, claudeVersion string) {
 	}
 	row("상태", state)
 
-	job := "없음"
-	if f.alive && st != nil && st.JobID != "" {
-		job = fmt.Sprintf("%s (%s 경과)", st.JobID, f.now.Sub(st.JobStarted).Round(time.Second))
+	var jobs []string
+	if f.alive && st != nil {
+		elapsed := func(since time.Time) time.Duration { return f.now.Sub(since).Round(time.Second) }
+		if st.JobID != "" {
+			jobs = append(jobs, fmt.Sprintf("%s (%s 경과)", st.JobID, elapsed(st.JobStarted)))
+		}
+		if st.StreamJobID != "" {
+			jobs = append(jobs, fmt.Sprintf("%s (스트리밍, %s 경과)", st.StreamJobID, elapsed(st.StreamJobStarted)))
+		}
 	}
-	row("현재 작업", job)
+	if len(jobs) == 0 {
+		jobs = []string{"없음"}
+	}
+	row("현재 작업", jobs[0])
+	for _, job := range jobs[1:] {
+		row("", job)
+	}
 
 	switch {
 	case server == "":

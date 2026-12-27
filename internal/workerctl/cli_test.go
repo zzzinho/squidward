@@ -396,6 +396,12 @@ func TestStatusCommand(t *testing.T) {
 			s.State, s.JobID, s.JobStarted = api.Busy, "JOB1", time.Now().Add(-time.Minute)
 			w.live(s)
 		}, true, []string{"일할 수 있음: 작업 실행 중", "JOB1 (1m0s 경과)", "접속 가능", "claude fake 1", "worker.log"}},
+		{"작업 두 개를 함께 표시", func(w *world) {
+			s := w.running(w.save(saved))
+			s.State, s.JobID, s.JobStarted = api.Busy, "JOB1", time.Now().Add(-time.Minute)
+			s.StreamJobID, s.StreamJobStarted = "JOB2", time.Now().Add(-2*time.Second)
+			w.live(s)
+		}, true, []string{"JOB1 (1m0s 경과)", "JOB2 (스트리밍, 2s 경과)"}},
 		{"실행 중으로 남은 상태 파일만 있으면 살아 있다고 하지 않음", func(w *world) {
 			w.live(w.running(w.save(saved)))
 			w.die()
