@@ -293,7 +293,7 @@ func (w *Worker) handle(ctx context.Context, claim *api.Claim) llm.Result {
 	go w.heartbeat(reportCtx, claim, cancelRun)
 
 	timeoutCtx, cancelTimeout := context.WithTimeout(runCtx, w.cfg.Timeout)
-	result := w.runner.Run(timeoutCtx, claim.Request)
+	result := w.runner.Run(timeoutCtx, claim.Request, nil)
 	cancelTimeout()
 
 	log := w.log.With("job", claim.ID, "caller", claim.Caller, "model", claim.Request.Model, "verdict", result.Verdict,

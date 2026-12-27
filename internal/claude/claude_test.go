@@ -2,8 +2,10 @@ package claude
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,8 +25,9 @@ func TestClassify(t *testing.T) {
 		authCheck  bool
 		output     string
 	}{
+		{name: "init 과 assistant 줄 뒤의 result 로 성공", stdout: "{\"type\":\"system\"}\n{\"type\":\"assistant\"}\n{\"type\":\"result\",\"is_error\":false,\"result\":\"hi\"}\n", verdict: llm.Succeeded, output: "hi"},
+		{name: "result 줄 중간에 끊긴 출력은 로그인 확인 대상", stdout: "{\"type\":\"system\"}\n{\"type\":\"result\",\"is_error\":false,\"result\":\"h", verdict: llm.Transient, authCheck: true},
 		{name: "객체 하나로 온 성공", stdout: `{"type":"result","subtype":"success","is_error":false,"result":"hi"}`, verdict: llm.Succeeded, output: "hi"},
-		{name: "배열로 온 성공", stdout: `[{"type":"system"},{"type":"assistant"},{"type":"result","is_error":false,"result":"hi"}]`, verdict: llm.Succeeded, output: "hi"},
 		{name: "스키마 요청에 structured_output 이 있으면 성공", stdout: `{"type":"result","is_error":false,"result":"{}","structured_output":{}}`, wantSchema: true, verdict: llm.Succeeded, output: "{}"},
 		{name: "스키마 요청에 structured_output 이 없으면 일시 오류", stdout: `{"type":"result","is_error":false,"result":"no"}`, wantSchema: true, verdict: llm.Transient},
 		{name: "없는 모델의 404 는 작업 실패", stdout: `{"type":"result","subtype":"success","is_error":true,"api_error_status":404,"result":"issue with the selected model"}`, verdict: llm.TaskFailed},
@@ -37,7 +40,9 @@ func TestClassify(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, authCheck := classify([]byte(tt.stdout), []byte(tt.stderr), tt.wantSchema)
+			e := &events{}
+			e.Write([]byte(tt.stdout))
+			got, authCheck := classify(e.finish(), []byte(tt.stderr), tt.wantSchema)
 			if got.Verdict != tt.verdict || authCheck != tt.authCheck || got.Output != tt.output {
 				t.Errorf("got (%s, %v, %q), want (%s, %v, %q)", got.Verdict, authCheck, got.Output, tt.verdict, tt.authCheck, tt.output)
 			}
@@ -59,7 +64,7 @@ func TestRunIsolation(t *testing.T) {
 	record := filepath.Join(t.TempDir(), "record")
 	r := fakeClaude(t, `{ env; echo "cwd-entries=$(ls -A | wc -l | tr -d ' ')"; echo "args=$*"; echo "stdin=["; cat; echo "]"; } > `+record+`
 echo '{"type":"result","is_error":false,"result":"ok"}'`)
-	got := r.Run(context.Background(), api.JobRequest{Model: "m", System: "secret-system", Prompt: "/context"})
+	got := r.Run(context.Background(), api.JobRequest{Model: "m", System: "secret-system", Prompt: "/context"}, nil)
 	if got.Verdict != llm.Succeeded {
 		t.Fatalf("got %+v", got)
 	}
@@ -107,13 +112,80 @@ func TestRunFailures(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), tt.timeout)
 			defer cancel()
 			start := time.Now()
-			got := tt.runner.Run(ctx, api.JobRequest{Model: "m", Prompt: "p"})
+			got := tt.runner.Run(ctx, api.JobRequest{Model: "m", Prompt: "p"}, nil)
 			if got.Verdict != tt.verdict {
 				t.Errorf("verdict = %s (%s), want %s", got.Verdict, got.Reason, tt.verdict)
 			}
 			// 자식의 자식이 파이프를 쥐고 있으면 WaitDelay(5초)까지 지연.
 			if elapsed := time.Since(start); tt.timeout < time.Second && elapsed > 4*time.Second {
 				t.Errorf("took %s", elapsed)
+			}
+		})
+	}
+}
+
+func TestRunStream(t *testing.T) {
+	delta := func(kind, field, text string) string {
+		return `echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"` + kind + `","` + field + `":"` + text + `"}}}'` + "\n"
+	}
+	const done = `echo '{"type":"result","is_error":false,"result":"ab"}'`
+	// pad 는 n 바이트의 x 를 개행 없이 출력.
+	pad := func(n int) string { return fmt.Sprintf("head -c %d /dev/zero | tr '\\0' x\n", n) }
+	longResult := `printf '{"type":"result","is_error":false,"result":"'` + "\n" + pad(3<<20) + `printf '"}\n'`
+	// 1MiB 짜리 이벤트 9개로 상한 8MiB 를 넘김.
+	manyEvents := "i=0; while [ $i -lt 9 ]; do\n" + `printf '{"type":"assistant","message":"'` + "\n" + pad(1<<20) + `printf '"}\n'` + "\ni=$((i+1)); done\n"
+	tooLong := pad(9<<20) + "echo\n"
+	tests := []struct {
+		name    string
+		script  string
+		stream  bool
+		verdict llm.Verdict
+		chunks  []string
+		output  int
+	}{
+		{"글 조각만 순서대로 전달", delta("thinking_delta", "thinking", "hmm") + delta("text_delta", "text", "a") +
+			delta("signature_delta", "signature", "sig") + delta("input_json_delta", "partial_json", "{") + delta("text_delta", "text", "b") + done,
+			true, llm.Succeeded, []string{"a", "b"}, 2},
+		{"수 MiB 의 result 줄을 유지", longResult, true, llm.Succeeded, nil, 3 << 20},
+		{"이벤트 총량이 상한을 넘어도 결과 유지", manyEvents + done, true, llm.Succeeded, nil, 2},
+		{"상한을 넘는 줄은 버리고 뒤의 결과를 읽음", tooLong + done, false, llm.Succeeded, nil, 2},
+		{"조각 뒤 result 없이 끝나면 일시 오류", delta("text_delta", "text", "a") + "exit 1", true, llm.Transient, []string{"a"}, 0},
+		{"개행 없이 끝난 result 도 읽음", `printf '{"type":"result","is_error":false,"result":"ab"}'`, false, llm.Succeeded, nil, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := fakeClaude(t, `if [ "$1" = auth ]; then exit 0; fi`+"\n"+tt.script)
+			var chunks []string
+			got := r.Run(context.Background(), api.JobRequest{Model: "m", Prompt: "p", Stream: tt.stream},
+				func(s string) { chunks = append(chunks, s) })
+			if got.Verdict != tt.verdict || !slices.Equal(chunks, tt.chunks) || len(got.Output) != tt.output {
+				t.Errorf("got (%s %q, %q, %d bytes), want (%s, %q, %d bytes)", got.Verdict, got.Reason, chunks, len(got.Output), tt.verdict, tt.chunks, tt.output)
+			}
+		})
+	}
+}
+
+func TestRunArgs(t *testing.T) {
+	tests := []struct {
+		name    string
+		stream  bool
+		partial bool
+	}{
+		{"stream 작업은 부분 메시지 요청", true, true},
+		{"stream 이 아니면 부분 메시지 미요청", false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			record := filepath.Join(t.TempDir(), "args")
+			r := fakeClaude(t, `echo "$*" > `+record+"\n"+`echo '{"type":"result","is_error":false,"result":"ok"}'`)
+			r.Run(context.Background(), api.JobRequest{Model: "m", Prompt: "p", Stream: tt.stream}, nil)
+			b, err := os.ReadFile(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := string(b)
+			if !strings.Contains(args, "--output-format stream-json --verbose") || strings.Contains(args, "--include-partial-messages") != tt.partial {
+				t.Errorf("args = %s", args)
 			}
 		})
 	}
