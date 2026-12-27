@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"github.com/zzzinho/squidward/internal/api"
+	"github.com/zzzinho/squidward/internal/llm"
 	"github.com/zzzinho/squidward/internal/store"
 )
 
@@ -31,22 +32,45 @@ const (
 	pollInterval = 200 * time.Millisecond
 )
 
+// Config 는 WorkerToken 과 API 중 하나 이상 필요.
 type Config struct {
+	// WorkerToken 이 비어 있으면 워커 API 는 모두 401.
 	WorkerToken string
+	// API 가 nil 이 아니면 작업을 먼저 API 로 처리하고, 소진되면 워커에 배정. 처리는 Run.
+	// Verdict 중 RateLimited 는 크레딧 소진, LoggedOut 은 인증 실패.
+	API llm.Runner
+	// Concurrency 는 API 로 동시에 처리하는 상한. 스트리밍과 비동기 각각.
+	Concurrency int
+	// Recheck 는 소진 뒤 API 를 다시 시험하는 간격.
+	Recheck time.Duration
 }
 
-type server struct {
+// Server 는 작업 API 의 handler 이자 API 처리의 주체.
+type Server struct {
+	http.Handler
 	store *store.Store
 	log   *slog.Logger
 	relay *relay
+
+	api         llm.Runner
+	concurrency int
+	// upstream 은 API 가 없으면 nil.
+	upstream *upstream
 }
 
-func New(st *store.Store, cfg Config, log *slog.Logger) (http.Handler, error) {
-	if cfg.WorkerToken == "" {
-		return nil, errors.New("a worker token is required")
+func New(st *store.Store, cfg Config, log *slog.Logger) (*Server, error) {
+	if cfg.WorkerToken == "" && cfg.API == nil {
+		return nil, errors.New("a worker token or an API runner is required")
 	}
-	s := &server{store: st, log: log, relay: newRelay(st)}
+	s := &Server{store: st, log: log, relay: newRelay(st), api: cfg.API, concurrency: cfg.Concurrency}
+	if cfg.API != nil {
+		if cfg.Concurrency <= 0 || cfg.Recheck <= 0 {
+			return nil, errors.New("api concurrency and recheck interval must be positive")
+		}
+		s.upstream = &upstream{recheck: cfg.Recheck}
+	}
 	mux := http.NewServeMux()
+	s.Handler = mux
 	caller, worker := s.requireCaller, requireToken(cfg.WorkerToken)
 	mux.Handle("POST /v1/jobs", caller(s.create))
 	mux.Handle("GET /v1/jobs/{id}", caller(s.get))
@@ -61,7 +85,15 @@ func New(st *store.Store, cfg Config, log *slog.Logger) (http.Handler, error) {
 	// 조각마다 DB 쓰기가 생기지 않도록 seen 을 거치지 않음.
 	mux.Handle("POST /v1/worker/jobs/{id}/chunk", worker(s.chunk))
 	mux.Handle("POST /v1/worker/jobs/{id}/finish", worker(s.seen(s.finish)))
-	return mux, nil
+	return s, nil
+}
+
+// APIState 는 API 처리의 현재 상태.
+func (s *Server) APIState() APIState {
+	if s.upstream == nil {
+		return APIState{}
+	}
+	return s.upstream.state()
 }
 
 func requireToken(token string) func(http.HandlerFunc) http.Handler {
@@ -70,7 +102,7 @@ func requireToken(token string) func(http.HandlerFunc) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			token, ok := bearer(r)
 			given := sha256.Sum256([]byte(token))
-			if !ok || subtle.ConstantTimeCompare(given[:], want[:]) != 1 {
+			if !ok || token == "" || subtle.ConstantTimeCompare(given[:], want[:]) != 1 {
 				writeError(w, http.StatusUnauthorized, "unauthorized")
 				return
 			}
@@ -80,7 +112,7 @@ func requireToken(token string) func(http.HandlerFunc) http.Handler {
 }
 
 // requireCaller 는 키의 주인을 handler 에 전달. 요청마다 DB 조회라 발급과 폐기가 바로 반영.
-func (s *server) requireCaller(next callerHandler) http.Handler {
+func (s *Server) requireCaller(next callerHandler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var caller api.Caller
 		err := store.ErrUnknownKey
@@ -105,7 +137,7 @@ func bearer(r *http.Request) (string, bool) {
 }
 
 // seen 은 워커 요청을 받을 때마다 마지막 접속 시각 갱신.
-func (s *server) seen(next http.HandlerFunc) http.HandlerFunc {
+func (s *Server) seen(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if id := r.Header.Get(api.WorkerHeader); id != "" {
 			if err := s.store.Touch(r.Context(), id); err != nil {
@@ -116,7 +148,7 @@ func (s *server) seen(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *server) status(w http.ResponseWriter, r *http.Request) {
+func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	var req api.WorkerStatus
 	if !decode(w, r, maxStatusBody, &req) {
 		return
@@ -138,7 +170,7 @@ func (s *server) status(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *server) create(w http.ResponseWriter, r *http.Request, caller api.Caller) {
+func (s *Server) create(w http.ResponseWriter, r *http.Request, caller api.Caller) {
 	var req api.JobRequest
 	if !decode(w, r, maxRequestBody, &req) {
 		return
@@ -180,7 +212,7 @@ func invalid(req api.JobRequest, key string) string {
 	return ""
 }
 
-func (s *server) get(w http.ResponseWriter, r *http.Request, caller api.Caller) {
+func (s *Server) get(w http.ResponseWriter, r *http.Request, caller api.Caller) {
 	var job api.Job
 	err := poll(r, func() (bool, error) {
 		var err error
@@ -194,7 +226,7 @@ func (s *server) get(w http.ResponseWriter, r *http.Request, caller api.Caller) 
 	writeJSON(w, http.StatusOK, job)
 }
 
-func (s *server) claim(w http.ResponseWriter, r *http.Request) {
+func (s *Server) claim(w http.ResponseWriter, r *http.Request) {
 	stream := r.URL.Query().Get("stream") == "true"
 	var claim *api.Claim
 	var state store.State
@@ -202,6 +234,10 @@ func (s *server) claim(w http.ResponseWriter, r *http.Request) {
 		// 끊긴 연결에는 작업을 배정하지 않음.
 		if r.Context().Err() != nil {
 			return true, nil
+		}
+		// API 가 처리하는 동안에는 작업이 없는 것과 같음.
+		if s.upstream != nil && !s.upstream.workersAllowed() {
+			return false, nil
 		}
 		var err error
 		claim, state, err = s.store.Claim(r.Context(), stream, r.Header.Get(api.WorkerHeader))
@@ -219,7 +255,7 @@ func (s *server) claim(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, claim)
 }
 
-func (s *server) heartbeat(w http.ResponseWriter, r *http.Request) {
+func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	var req api.Heartbeat
 	if !decode(w, r, maxRequestBody, &req) {
 		return
@@ -231,7 +267,7 @@ func (s *server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *server) finish(w http.ResponseWriter, r *http.Request) {
+func (s *Server) finish(w http.ResponseWriter, r *http.Request) {
 	var req api.Finish
 	if !decode(w, r, maxFinishBody, &req) {
 		return
@@ -273,7 +309,7 @@ func poll(r *http.Request, check func() (done bool, err error)) error {
 	}
 }
 
-func (s *server) fail(w http.ResponseWriter, err error) {
+func (s *Server) fail(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, err.Error())

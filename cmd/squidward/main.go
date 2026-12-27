@@ -12,10 +12,12 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/zzzinho/squidward/internal/admin"
+	"github.com/zzzinho/squidward/internal/anthropic"
 	"github.com/zzzinho/squidward/internal/server"
 	"github.com/zzzinho/squidward/internal/store"
 	"github.com/zzzinho/squidward/internal/workerctl"
@@ -24,6 +26,8 @@ import (
 const (
 	workerTokenEnv = "SQUIDWARD_WORKER_TOKEN"
 	adminTokenEnv  = "SQUIDWARD_ADMIN_TOKEN"
+	// apiKeyEnv 는 전용 이름. ANTHROPIC_API_KEY 는 다른 용도의 키로 과금될 수 있어 읽지 않음.
+	apiKeyEnv = "SQUIDWARD_ANTHROPIC_API_KEY"
 )
 
 func main() {
@@ -63,13 +67,20 @@ func runServer(ctx context.Context, args []string, log *slog.Logger) error {
 	fs.DurationVar(&opts.Lease, "lease", 2*time.Minute, "lease duration")
 	fs.DurationVar(&opts.TTL, "ttl", 24*time.Hour, "expiry of queued jobs")
 	fs.IntVar(&opts.MaxAttempts, "max-attempts", 3, "attempts before a job fails")
+	apiURL := fs.String("api-url", "", "Claude API base URL for testing, empty for api.anthropic.com")
+	var cfg server.Config
+	fs.IntVar(&cfg.Concurrency, "api-concurrency", 8, "concurrent Claude API jobs, each for stream and async")
+	fs.DurationVar(&cfg.Recheck, "api-recheck", 10*time.Minute, "interval to retry the Claude API after credits run out")
 	fs.Parse(args)
 	if opts.Lease <= 0 || opts.TTL <= 0 || opts.MaxAttempts <= 0 {
 		return errors.New("lease, ttl and max-attempts must be positive")
 	}
-	cfg := server.Config{WorkerToken: os.Getenv(workerTokenEnv)}
-	if cfg.WorkerToken == "" {
-		return fmt.Errorf("%s must be set", workerTokenEnv)
+	cfg.WorkerToken = os.Getenv(workerTokenEnv)
+	if key := strings.TrimSpace(os.Getenv(apiKeyEnv)); key != "" {
+		cfg.API = anthropic.New(key, *apiURL)
+	}
+	if cfg.WorkerToken == "" && cfg.API == nil {
+		return fmt.Errorf("%s or %s must be set", workerTokenEnv, apiKeyEnv)
 	}
 	adminCfg := admin.Config{Token: os.Getenv(adminTokenEnv), WorkerToken: cfg.WorkerToken}
 	if *adminAddr != "" && adminCfg.Token == "" {
@@ -87,14 +98,29 @@ func runServer(ctx context.Context, args []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	if cfg.API != nil {
+		log.Info("claude api enabled", "concurrency", cfg.Concurrency)
+	}
 	listeners := []listener{{"listening", *addr, handler}}
 	if *adminAddr != "" {
+		adminCfg.API = handler.APIState
 		ui, err := admin.New(st, adminCfg, log)
 		if err != nil {
 			return err
 		}
 		listeners = append(listeners, listener{"admin listening", *adminAddr, ui})
 	}
+	runCtx, stopRun := context.WithCancel(ctx)
+	ran := make(chan struct{})
+	go func() {
+		defer close(ran)
+		handler.Run(runCtx)
+	}()
+	// st.Close 보다 먼저 실행되어, 하던 작업을 반납한 뒤 DB 를 닫음.
+	defer func() {
+		stopRun()
+		<-ran
+	}()
 	return serve(ctx, log, listeners)
 }
 

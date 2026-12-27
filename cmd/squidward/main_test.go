@@ -70,3 +70,33 @@ func TestServerStartsWithoutKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestServerCredentials(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     map[string]string
+		wantErr bool
+		api     bool
+	}{
+		{"워커 토큰만이면 시작", map[string]string{workerTokenEnv: "worker"}, false, false},
+		{"API 키만이면 시작", map[string]string{apiKeyEnv: "sk-ant-test"}, false, true},
+		{"둘 다 없으면 거절", nil, true, false},
+		{"ANTHROPIC_API_KEY 는 읽지 않음", map[string]string{"ANTHROPIC_API_KEY": "sk-ant-test"}, true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, name := range []string{workerTokenEnv, apiKeyEnv, "ANTHROPIC_API_KEY"} {
+				t.Setenv(name, tt.env[name])
+			}
+			t.Setenv(adminTokenEnv, "admin")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			logs := &serverLog{stop: cancel}
+			err := runServer(ctx, []string{"--addr", "127.0.0.1:0", "--admin-addr", "127.0.0.1:0", "--db", filepath.Join(t.TempDir(), "jobs.db")},
+				slog.New(slog.NewTextHandler(logs, nil)))
+			if (err != nil) != tt.wantErr || strings.Contains(logs.String(), "claude api enabled") != tt.api || strings.Contains(logs.String(), "sk-ant-test") {
+				t.Errorf("err = %v, log:\n%s", err, logs)
+			}
+		})
+	}
+}

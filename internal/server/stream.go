@@ -18,7 +18,7 @@ const (
 	writeSize = 64 << 10
 )
 
-func (s *server) chunk(w http.ResponseWriter, r *http.Request) {
+func (s *Server) chunk(w http.ResponseWriter, r *http.Request) {
 	var req api.Chunk
 	if !decode(w, r, maxFinishBody, &req) {
 		return
@@ -35,12 +35,12 @@ func (s *server) chunk(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, api.ChunkAck{Have: have})
 }
 
-func (s *server) stream(w http.ResponseWriter, r *http.Request, caller api.Caller) {
+func (s *Server) stream(w http.ResponseWriter, r *http.Request, caller api.Caller) {
 	s.follow(w, r, caller, r.PathValue("id"))
 }
 
 // follow 는 caller 의 작업이 끝날 때까지 결과를 SSE 로 중계. 연결이 끊겨도 작업은 계속됨.
-func (s *server) follow(w http.ResponseWriter, r *http.Request, caller api.Caller, id string) {
+func (s *Server) follow(w http.ResponseWriter, r *http.Request, caller api.Caller, id string) {
 	// 첫 조회와 구독 사이의 완료를 놓치지 않도록 구독이 먼저.
 	sub, unsubscribe := s.relay.subscribe(id)
 	defer unsubscribe()
