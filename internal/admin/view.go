@@ -141,8 +141,19 @@ func headline(workers []workerRow) (text, level string) {
 
 type jobRow struct {
 	ID, Caller, Model, Status, Label, Reason, Elapsed string
-	Attempts                                          int
-	Created, Finished                                 stamp
+	// Input 과 Output 은 한 줄로 만든 본문의 앞부분.
+	Input, Output                       string
+	Attempts, InputTokens, OutputTokens int
+	Created, Finished                   stamp
+}
+
+// oneLine 은 줄바꿈과 연속 공백을 한 칸으로. 잘린 본문은 끝에 줄임표.
+func oneLine(preview string) string {
+	cut := ""
+	if runes := []rune(preview); len(runes) > store.PreviewRunes {
+		preview, cut = string(runes[:store.PreviewRunes]), "…"
+	}
+	return strings.Join(strings.Fields(preview), " ") + cut
 }
 
 func jobOf(j store.JobSummary, now time.Time) jobRow {
@@ -153,6 +164,7 @@ func jobOf(j store.JobSummary, now time.Time) jobRow {
 	return jobRow{
 		ID: j.ID, Caller: string(j.Caller), Model: j.Model, Status: string(j.Status), Label: statusLabels[j.Status], Reason: j.Reason,
 		Attempts: j.Attempts, Elapsed: span(end.Sub(j.QueuedAt)),
+		Input: oneLine(j.Input), Output: oneLine(j.Output), InputTokens: j.InputTokens, OutputTokens: j.OutputTokens,
 		Created: stampOf(j.CreatedAt, now), Finished: stampOf(j.FinishedAt, now),
 	}
 }
@@ -188,6 +200,9 @@ func jobsURL(f store.Filter, page int) string {
 	}
 	if f.Caller != "" {
 		q.Set("caller", string(f.Caller))
+	}
+	if f.Query != "" {
+		q.Set("q", f.Query)
 	}
 	if page > 1 {
 		q.Set("page", strconv.Itoa(page))
@@ -268,12 +283,15 @@ type listPage struct {
 	Statuses, Callers []link
 	Jobs              []jobRow
 	Page              int
+	// Status 와 Caller 는 검색할 때 유지할 선택. Clear 는 검색어만 뺀 주소.
+	Status, Caller, Query, Clear string
 	// Prev 와 Next 는 해당 쪽이 없으면 빈 문자열.
 	Prev, Next string
 }
 
 func listOf(jobs []store.JobSummary, f store.Filter, callers []api.Caller, page int, more bool, now time.Time) listPage {
-	p := listPage{Jobs: jobsOf(jobs, now), Page: page}
+	p := listPage{Jobs: jobsOf(jobs, now), Page: page, Status: string(f.Status), Caller: string(f.Caller), Query: f.Query,
+		Clear: jobsURL(store.Filter{Status: f.Status, Caller: f.Caller}, 1)}
 	if page > 1 {
 		p.Prev = jobsURL(f, page-1)
 	}
@@ -282,12 +300,12 @@ func listOf(jobs []store.JobSummary, f store.Filter, callers []api.Caller, page 
 	}
 	for _, s := range []api.Status{"", api.Queued, api.Running, api.Succeeded, api.Failed} {
 		label := cmp.Or(statusLabels[s], "전체")
-		p.Statuses = append(p.Statuses, link{label, jobsURL(store.Filter{Status: s, Caller: f.Caller}, 1), f.Status == s})
+		p.Statuses = append(p.Statuses, link{label, jobsURL(store.Filter{Status: s, Caller: f.Caller, Query: f.Query}, 1), f.Status == s})
 	}
 	if len(callers) > 0 {
 		for _, c := range append([]api.Caller{""}, callers...) {
 			label := cmp.Or(string(c), "전체")
-			p.Callers = append(p.Callers, link{label, jobsURL(store.Filter{Status: f.Status, Caller: c}, 1), f.Caller == c})
+			p.Callers = append(p.Callers, link{label, jobsURL(store.Filter{Status: f.Status, Caller: c, Query: f.Query}, 1), f.Caller == c})
 		}
 	}
 	return p

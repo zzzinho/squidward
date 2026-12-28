@@ -31,6 +31,8 @@ const (
 	sessionCookie = "squidward_session"
 	sessionTTL    = 12 * time.Hour
 	maxForm       = 4 << 10
+	// maxQuery 는 검색어의 글자 수 상한.
+	maxQuery = 200
 	// previewBytes 를 넘는 본문은 앞부분만 표시.
 	previewBytes = 4000
 	csp          = "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; " +
@@ -246,14 +248,16 @@ func (a *admin) jobs(w http.ResponseWriter, r *http.Request) {
 	if !slices.Contains(callers, caller) {
 		caller = ""
 	}
-	filter := store.Filter{Status: status, Caller: caller}
+	query := []rune(strings.TrimSpace(r.URL.Query().Get("q")))
+	filter := store.Filter{Status: status, Caller: caller, Query: string(query[:min(len(query), maxQuery)])}
 	jobs, more, err := a.store.List(r.Context(), filter, page)
 	if err != nil {
 		a.fail(w, err)
 		return
 	}
+	// 검색은 저장한 본문을 모두 읽으므로 결과 화면은 자동 갱신에서 제외.
 	a.render(w, "jobs", http.StatusOK,
-		view{Title: "작업", Nav: "jobs", SignedIn: true, Refresh: true, Data: listOf(jobs, filter, callers, page, more, a.now())})
+		view{Title: "작업", Nav: "jobs", SignedIn: true, Refresh: filter.Query == "", Data: listOf(jobs, filter, callers, page, more, a.now())})
 }
 
 func (a *admin) job(w http.ResponseWriter, r *http.Request) {

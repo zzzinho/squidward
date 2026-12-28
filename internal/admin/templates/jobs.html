@@ -1,5 +1,13 @@
 {{define "main"}}
 <h1>작업</h1>
+<form class="search" method="get" action="/jobs" role="search">
+{{if .Status}}<input type="hidden" name="status" value="{{.Status}}">{{end}}
+{{if .Caller}}<input type="hidden" name="caller" value="{{.Caller}}">{{end}}
+<input type="search" name="q" value="{{.Query}}" maxlength="200" placeholder="시스템 지시, 입력, 출력에서 검색" aria-label="내용 검색">
+<button>검색</button>
+{{if .Query}}<a href="{{.Clear}}">검색 지우기</a>{{end}}
+</form>
+{{if .Query}}<p class="muted">“{{.Query}}” 검색 결과. 자동 갱신 안 함</p>{{end}}
 <ul class="counts" aria-label="상태">
 {{range .Statuses}}
 <li><a href="{{.Href}}"{{if .Active}} aria-current="page"{{end}}>{{.Label}}</a></li>
@@ -13,7 +21,8 @@
 {{end}}
 </ul>
 {{end}}
-{{if .Jobs}}{{template "jobtable" .Jobs}}{{else}}<p class="muted">해당하는 작업 없음</p>{{end}}
+{{if .Jobs}}{{template "jobtable" .Jobs}}{{else if .Query}}<p class="muted">“{{.Query}}” 가 들어 있는 작업 없음{{if or .Status .Caller}}. 선택한 상태와 호출자 안에서만 검색한 결과{{end}}</p>
+{{else}}<p class="muted">해당하는 작업 없음</p>{{end}}
 <p class="pager">
 {{if .Prev}}<a href="{{.Prev}}">이전</a>{{end}}
 <span class="muted">{{.Page}}쪽</span>
