@@ -2,7 +2,14 @@
 <h1>API 키 발급</h1>
 <p class="notice" role="status">{{if .Existing}}기존 프로그램 <b>{{.Caller}}</b> 에 키 추가{{else}}새 프로그램 <b>{{.Caller}}</b> 의 키 발급{{end}}</p>
 <p><b>지금 복사해 둘 것. 이 화면을 벗어나면 다시 볼 수 없음</b></p>
-<pre>{{.Secret}}</pre>
+<div class="copy">
+<pre id="secret">{{.Secret}}</pre>
+<button type="button" class="icon" data-copy="secret" title="키 복사" aria-label="키 복사" hidden>
+<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg>
+</button>
+<span role="status"></span>
+</div>
+<script src="/static/copy.js" defer></script>
 <h2>사용 예시</h2>
 <p class="muted">주소는 서버의 작업 API 주소로 바꿈</p>
 <pre>SQUIDWARD_URL=http://127.0.0.1:8080

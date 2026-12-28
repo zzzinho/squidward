@@ -20,7 +20,7 @@ func TestIssueKey(t *testing.T) {
 		// issued 는 새로 생긴 키의 수.
 		issued int
 	}{
-		{"새 이름은 새 프로그램", "news", 200, []string{"새 프로그램 <b>news</b>", "다시 볼 수 없음", `curl -sS "$SQUIDWARD_URL/v1/jobs"`}, 1},
+		{"새 이름은 새 프로그램", "news", 200, []string{"새 프로그램 <b>news</b>", "다시 볼 수 없음", `<pre id="secret">sqw_`, `data-copy="secret"`, `src="/static/copy.js"`, `curl -sS "$SQUIDWARD_URL/v1/jobs"`}, 1},
 		{"있는 이름은 키 추가", "blog", 200, []string{"기존 프로그램 <b>blog</b> 에 키 추가"}, 1},
 		{"이름 앞뒤의 공백 무시", " blog ", 200, []string{"기존 프로그램 <b>blog</b>"}, 1},
 		{"빈 이름은 같은 폼에 이유 표시", "", 400, []string{`role="alert">이름은`, `action="/keys"`}, 0},
