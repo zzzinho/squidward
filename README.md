@@ -98,6 +98,21 @@ export SQUIDWARD_ADMIN_TOKEN=$(openssl rand -hex 32)
 
 기본 주소는 `http://127.0.0.1:8080`. 다른 머신에서 접속하려면 앞단에 TLS 리버스 프록시 필요.
 
+컨테이너로 실행하는 방법. DB는 `/data`에 저장되므로 볼륨 필요.
+
+```sh
+docker build -t squidward-server .
+docker run -d --name squidward-server --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 -p 127.0.0.1:8081:8081 -v squidward-data:/data \
+  -e SQUIDWARD_WORKER_TOKEN -e SQUIDWARD_ADMIN_TOKEN squidward-server
+```
+
+- 이미지의 서버는 컨테이너 안의 모든 주소로 수신. 공개 범위는 `-p`로 결정하며, 관리자 UI의 8081은 인터넷에 열지 않기
+- 실행 인자를 바꾸면 기본 인자 전체를 대체. `server --addr=:8080 --admin-addr=:8081 --db=/data/squidward.db` 뒤에 추가
+- 실행 사용자는 UID 65532. 폴더를 직접 연결하면 이 사용자의 쓰기 권한 필요
+- SQLite 파일을 쓰므로 서버는 하나만 실행. 업데이트할 때도 옛 컨테이너를 먼저 정지
+- 워커는 이미지가 아니라 LLM 머신에서 바이너리로 실행(2)
+
 ### 2. 워커
 
 LLM 머신에서 실행. 먼저 Claude 토큰 발급. 브라우저에서 승인하면 터미널에 1년짜리 토큰이 표시됨.
@@ -289,7 +304,6 @@ SQUIDWARD_DOCKER_TEST=1 go test ./internal/claude
 
 - 완료 7일 뒤 프롬프트와 결과 삭제. PoC에서는 계속 보관
 - 작업 중 잠자기 방지(`caffeinate`)
-- 서버용 컨테이너 이미지
 - 서버와 워커의 버전 확인
 - 토큰 생성 명령
 - `claude -p` 이외의 실행부

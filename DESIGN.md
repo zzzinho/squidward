@@ -286,6 +286,8 @@ claude -p --safe-mode --restricted --tools "" --strict-mcp-config \
 
 **결정**: 서버는 평문 HTTP로 수신하고, TLS는 앞단의 리버스 프록시나 플랫폼 담당. 기본 바인드 주소는 `127.0.0.1`. 특정 플랫폼을 가정하지 않음. API 키와 워커 토큰은 각각 선택이며 둘 다 없으면 시작 거절. API 처리를 쓰는 서버는 Claude API로 나가는 HTTPS 필요.
 
+**서버 이미지**: `Dockerfile`은 서버 전용. 바이너리와 인증 기관 목록만 담고 셸은 없음. 읽기 전용 파일 시스템과 권한 없는 사용자로 실행 가능 [측정]. 워커는 작업마다 Docker 컨테이너를 만들므로 이미지로 제공하지 않음. 컨테이너에 Docker 소켓을 넘기면 LLM 머신의 관리자 권한을 주는 것과 동일.
+
 **이유**: 인증서 관리는 배포 환경마다 다름. 기본값이 로컬 바인드면 TLS 없이 실수로 공개되는 일을 방지.
 
 **응답 대기**: long poll은 앞단 프록시의 대기 제한보다 짧아야 함. nginx의 `proxy_read_timeout` [문서](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)과 AWS ALB의 idle timeout [문서](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-load-balancer-attributes.html)은 기본 60초. 30초면 둘 다 제한 이내. 스트리밍 응답은 15초마다 주석 줄을 보내 연결 유지.
