@@ -321,9 +321,26 @@ SQUIDWARD_TEST_DATABASE_URL='postgres://<계정>:<비밀번호>@127.0.0.1:5432/<
 설정:
 
 - `server --admin-addr <주소>`: 관리자 UI의 주소. 빈 문자열(`--admin-addr=""`)이면 비활성
+- `server --addr ""`: 작업 API 없이 관리자 화면만 실행(아래)
 - 관리자 토큰은 워커 토큰과 다른 값. UI를 켠 상태에서 관리자 토큰이 없으면 서버 실행 불가
 - 화면에 보이는 워커 이름은 `worker setup`에서 지정. 기본값은 hostname
-- 세션은 12시간 뒤 종료. 서버를 다시 시작해도 종료
+- 세션은 12시간 뒤 종료. DB에 저장하므로 서버를 다시 시작해도 유지되며, 관리자 토큰을 바꾸면 모두 무효
+- 개요의 Claude API 상태는 작업 API 서버가 DB에 마지막으로 기록한 값
+
+관리자 화면은 작업 API와 다른 프로세스로 실행 가능. 두 프로세스는 같은 DB를 사용.
+
+```sh
+# 작업 API
+SQUIDWARD_WORKER_TOKEN=... ./squidward server --admin-addr ""
+# 관리자 화면. 워커 토큰과 API 키 불필요
+SQUIDWARD_ADMIN_TOKEN=... ./squidward server --addr ""
+```
+
+- 같은 DB는 같은 `SQUIDWARD_DATABASE_URL`, SQLite라면 같은 머신의 같은 `--db` 파일. 네트워크 파일 시스템의 SQLite 파일 공유는 금지
+- `--ttl`, `--max-attempts`는 두 프로세스에 같은 값 지정. 관리자 화면의 조회와 다시 실행에도 만료와 시도 횟수가 적용됨
+- 관리자 화면만 실행하는 프로세스는 API 처리를 하지 않고, 작업 API 서버가 기록한 API 상태를 바꾸지 않음
+- 워커 토큰을 주면 관리자 토큰과 다른지 확인. 주지 않으면 이 확인은 생략
+- `--addr`과 `--admin-addr`이 모두 비면 실행 불가
 
 서버의 임대 시간(`--lease`)은 워커의 하트비트 간격(`--heartbeat`)보다 길어야 함. 나머지 설정은 `server -h`, `worker run -h`로 확인.
 

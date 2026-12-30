@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -196,6 +197,36 @@ func TestFinishStoresUnstorableText(t *testing.T) {
 			}
 			if result != tt.result || d.Reason != tt.reason || d.FinishedAt.IsZero() {
 				t.Errorf("got %q %q (%s), want %q %q", result, d.Reason, d.Status, tt.result, tt.reason)
+			}
+		})
+	}
+}
+
+func TestOpenConcurrently(t *testing.T) {
+	tests := []struct {
+		name      string
+		processes int
+	}{
+		{"둘이 동시에 처음 열어도 모두 성공", 2},
+		{"여덟이 동시에 처음 열어도 모두 성공", 8},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// 겹치는 순간이 실행마다 달라 여러 번.
+			for range 10 {
+				source := storetest.Source(t)
+				var wg sync.WaitGroup
+				for range tt.processes {
+					wg.Go(func() {
+						s, err := Open(source, Options{})
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						s.Close()
+					})
+				}
+				wg.Wait()
 			}
 		})
 	}

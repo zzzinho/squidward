@@ -76,6 +76,7 @@ type Overview struct {
 	QueuedByCaller []CallerBacklog
 	Workers        []Worker
 	RecentFailed   []JobSummary
+	API            APIState
 }
 
 func (s *Store) Overview(ctx context.Context) (Overview, error) {
@@ -104,6 +105,9 @@ func (s *Store) Overview(ctx context.Context) (Overview, error) {
 			return err
 		}
 		if o.Workers, err = s.workers(ctx, tx); err != nil {
+			return err
+		}
+		if o.API, err = apiState(ctx, tx); err != nil {
 			return err
 		}
 		o.RecentFailed, err = summaries(ctx, tx, `WHERE status = 'failed'`, `finished_at DESC, rowid DESC`, recentLimit, 0)

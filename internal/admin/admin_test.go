@@ -235,6 +235,37 @@ func TestSessionEnds(t *testing.T) {
 	}
 }
 
+// 세션은 DB 에 있어 관리자 화면을 다시 시작해도 남음.
+func TestSessionSurvivesRestart(t *testing.T) {
+	tests := []struct {
+		name   string
+		token  string
+		logout bool
+		code   int
+	}{
+		{"다시 시작해도 로그인 유지", "admin", false, http.StatusOK},
+		{"관리자 토큰을 바꾸면 옛 세션은 무효", "rotated", false, http.StatusSeeOther},
+		{"로그아웃한 세션은 다시 시작해도 무효", "admin", true, http.StatusSeeOther},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.login()
+			if tt.logout {
+				h.do("POST", "/logout", nil)
+			}
+			var err error
+			h.h, err = New(h.st, Config{Token: tt.token, Now: func() time.Time { return h.now }}, slog.New(slog.DiscardHandler))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w := h.do("GET", "/", nil); w.Code != tt.code {
+				t.Errorf("status = %d, want %d", w.Code, tt.code)
+			}
+		})
+	}
+}
+
 func TestCrossOrigin(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -398,26 +429,31 @@ func TestHeadline(t *testing.T) {
 	}
 }
 
+// 화면은 API 를 처리하는 프로세스가 DB 에 기록한 상태를 표시.
 func TestAPIStateIsShown(t *testing.T) {
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	tests := []struct {
 		name  string
-		state server.APIState
+		state store.APIState
 		want  []string
 	}{
-		{"미설정이면 워커 상태가 제목", server.APIState{}, []string{"처리 불가: 접속한 워커 없음", "미설정"}},
-		{"사용 중이면 워커가 없어도 처리 가능", server.APIState{Configured: true}, []string{"처리 가능: Claude API 로 처리", "사용 중"}},
-		{"소진이면 다음 확인 시각과 워커 상태", server.APIState{Configured: true, Local: true, NextCheck: now.Add(10 * time.Minute)},
-			[]string{"처리 불가: 접속한 워커 없음", "크레딧 소진으로 로컬 처리 중, 다음 확인 2026-01-01 12:10:00 UTC"}},
-		{"확인할 때가 지나면 다음 작업으로 확인", server.APIState{Configured: true, Local: true, NextCheck: now.Add(-time.Minute)},
+		{"미설정이면 워커 상태가 제목", store.APIState{}, []string{"처리 불가: 접속한 워커 없음", "미설정"}},
+		{"사용 중이면 워커가 없어도 처리 가능", store.APIState{Configured: true}, []string{"처리 가능: Claude API 로 처리", "사용 중"}},
+		{"소진이면 다음 확인 시각과 워커 상태", store.APIState{Configured: true, Local: true, NextCheck: now.Add(10 * time.Minute)},
+			[]string{"처리 불가: 접속한 워커 없음", "크레딧 소진으로 로컬 처리 중, 다음 확인 " + now.Add(10*time.Minute).Local().Format("2006-01-02 15:04:05 MST")}},
+		{"확인할 때가 지나면 다음 작업으로 확인", store.APIState{Configured: true, Local: true, NextCheck: now.Add(-time.Minute)},
 			[]string{"크레딧 소진으로 로컬 처리 중, 다음 작업으로 다시 확인"}},
-		{"인증 실패", server.APIState{Configured: true, AuthFailedAt: now.Add(-time.Minute)},
+		{"인증 실패", store.APIState{Configured: true, AuthFailedAt: now.Add(-time.Minute)},
 			[]string{"처리 실패: Claude API 인증 실패", "최근 인증 실패 1분 전, API 키 확인 필요"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			page := overviewOf(store.Overview{}, tt.state, now)
-			got := page.Headline + "\n" + page.API
+			h := newHarness(t)
+			h.login()
+			if err := h.st.SaveAPIState(context.Background(), tt.state); err != nil {
+				t.Fatal(err)
+			}
+			got := h.do("GET", "/", nil).Body.String()
 			for _, want := range tt.want {
 				if !strings.Contains(got, want) {
 					t.Errorf("got %q, want %q", got, want)

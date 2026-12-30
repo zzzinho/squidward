@@ -14,9 +14,10 @@ import (
 // apiTimeout 은 작업 하나의 실행 상한. 워커의 --timeout 기본값과 같음.
 const apiTimeout = 10 * time.Minute
 
-// Run 은 큐의 작업을 API 로 처리. ctx 가 끝나면 하던 작업을 시도 차감 없이 반납하고 반환.
-// API 가 없으면 바로 반환.
+// Run 은 API 처리의 상태를 기록하고 큐의 작업을 API 로 처리. ctx 가 끝나면 하던 작업을 시도 차감 없이 반납하고 반환.
+// API 가 없으면 미설정을 기록하고 바로 반환.
 func (s *Server) Run(ctx context.Context) {
+	s.publish(ctx)
 	if s.upstream == nil {
 		return
 	}
@@ -139,6 +140,8 @@ func (s *Server) execute(ctx context.Context, claim *api.Claim, probe bool, stop
 	if verdict == llm.LoggedOut {
 		s.log.Warn("api authentication failed: check the API key", "job", claim.ID)
 	}
+	// 반납한 작업이 보이기 전에 기록.
+	s.publish(keep)
 	if errors.Is(context.Cause(runCtx), store.ErrLeaseLost) {
 		s.log.Warn("lease lost, result discarded", "job", claim.ID)
 		return
@@ -176,4 +179,22 @@ func (s *Server) beat(ctx context.Context, claim *api.Claim, cancelRun context.C
 			s.log.Warn("heartbeat failed", "job", claim.ID, "error", err)
 		}
 	}
+}
+
+// publish 는 바뀐 API 처리 상태를 관리자 화면이 읽는 DB 에 기록. 실패해도 작업 처리는 계속하고 다음 결과에서 다시 기록.
+func (s *Server) publish(ctx context.Context) {
+	s.publishing.Lock()
+	defer s.publishing.Unlock()
+	var state store.APIState
+	if s.upstream != nil {
+		state = s.upstream.state()
+	}
+	if s.published != nil && *s.published == state {
+		return
+	}
+	if err := s.store.SaveAPIState(context.WithoutCancel(ctx), state); err != nil {
+		s.log.Warn("save api state failed", "error", err)
+		return
+	}
+	s.published = &state
 }

@@ -146,3 +146,50 @@ func TestDatabaseSource(t *testing.T) {
 		})
 	}
 }
+
+func TestServerAddresses(t *testing.T) {
+	saved := store.APIState{Configured: true, Local: true}
+	tests := []struct {
+		name    string
+		addr    string
+		admin   string
+		env     map[string]string
+		wantErr bool
+		jobAPI  bool
+		state   store.APIState
+	}{
+		{"--addr 가 비면 워커 토큰과 API 키 없이 관리자 화면만", "", "127.0.0.1:0", nil, false, false, saved},
+		{"관리자 화면만 실행은 API 처리를 하지 않고 기록한 상태를 유지", "", "127.0.0.1:0", map[string]string{apiKeyEnv: "sk-ant-test"}, false, false, saved},
+		{"작업 API 서버는 시작할 때 API 상태를 기록", "127.0.0.1:0", "127.0.0.1:0", map[string]string{workerTokenEnv: "worker"}, false, true, store.APIState{}},
+		{"두 주소가 모두 비면 거절", "", "", map[string]string{workerTokenEnv: "worker"}, true, false, saved},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, name := range []string{workerTokenEnv, apiKeyEnv} {
+				t.Setenv(name, tt.env[name])
+			}
+			t.Setenv(adminTokenEnv, "admin")
+			source := useDatabase(t)
+			st, err := store.Open(source, store.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			if err := st.SaveAPIState(context.Background(), saved); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			logs := &serverLog{stop: cancel}
+			err = runServer(ctx, []string{"--addr", tt.addr, "--admin-addr", tt.admin, "--db", fileFlag(source)},
+				slog.New(slog.NewTextHandler(logs, nil)))
+			if (err != nil) != tt.wantErr || strings.Contains(logs.String(), "msg=listening") != tt.jobAPI ||
+				strings.Contains(logs.String(), "claude api enabled") {
+				t.Errorf("err = %v, log:\n%s", err, logs)
+			}
+			if o, err := st.Overview(context.Background()); err != nil || o.API != tt.state {
+				t.Errorf("state = %+v, %v, want %+v", o.API, err, tt.state)
+			}
+		})
+	}
+}

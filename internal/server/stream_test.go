@@ -413,7 +413,7 @@ func TestClaimByStream(t *testing.T) {
 func TestRelayReleasesBuffers(t *testing.T) {
 	ctx := context.Background()
 	// 임대 만료를 기다리는 행에만 짧은 임대. 나머지는 느린 머신에서도 만료되지 않아야 함.
-	const short, long = 500 * time.Millisecond, time.Minute
+	const short, long = 2 * time.Second, time.Minute
 	type env struct {
 		st    *store.Store
 		r     *relay

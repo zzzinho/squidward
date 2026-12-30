@@ -17,7 +17,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/zzzinho/squidward/internal/api"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 var (
@@ -69,12 +70,12 @@ type State struct {
 }
 
 // schemaVersion 은 PRAGMA user_version 값. migrationFrom 부터 차례로 이전하고 그 밖의 버전의 파일은 거절.
-const schemaVersion = migrationFrom + 3
+const schemaVersion = migrationFrom + 4
 
 const migrationFrom = 3
 
 // migrations 는 migrationFrom 부터 버전을 하나씩 올리는 이전. 결과 스키마는 새로 만든 것과 같아야 함.
-var migrations = [schemaVersion - migrationFrom]func(tx *sql.Tx, now time.Time) error{migrateV3, migrateV4, migrateV5}
+var migrations = [schemaVersion - migrationFrom]func(tx *sql.Tx, now time.Time) error{migrateV3, migrateV4, migrateV5, migrateV6}
 
 func migrateV3(tx *sql.Tx, _ time.Time) error {
 	_, err := tx.Exec(`
@@ -130,6 +131,12 @@ func migrateV4(tx *sql.Tx, now time.Time) error {
 // migrateV5 는 시도에 처리한 곳을 추가. 옛 시도는 모두 워커가 실행.
 func migrateV5(tx *sql.Tx, _ time.Time) error {
 	_, err := tx.Exec(`ALTER TABLE attempts ADD COLUMN source TEXT NOT NULL DEFAULT 'local'`)
+	return err
+}
+
+// migrateV6 은 관리자 세션과 API 처리 상태의 표를 추가.
+func migrateV6(tx *sql.Tx, _ time.Time) error {
+	_, err := tx.Exec(sharedSchema)
 	return err
 }
 
@@ -241,6 +248,20 @@ CREATE TABLE keys (
 	created_at   INTEGER NOT NULL,
 	last_used_at INTEGER,
 	revoked_at   INTEGER
+);` + sharedSchema
+
+// sharedSchema 는 프로세스의 메모리 대신 DB 에 두는 관리자 세션과 API 처리 상태. 새 파일과 이전이 함께 씀.
+const sharedSchema = `
+CREATE TABLE sessions (
+	hash       TEXT PRIMARY KEY,
+	expires_at INTEGER NOT NULL
+);
+CREATE TABLE api_state (
+	id             INTEGER PRIMARY KEY CHECK (id = 1),
+	configured     INTEGER NOT NULL,
+	fallback       INTEGER NOT NULL,
+	next_check     INTEGER,
+	auth_failed_at INTEGER
 );`
 
 // Open 의 source 는 SQLite 파일 경로, 또는 postgres:// 나 postgresql:// 로 시작하는 접속 URL.
@@ -268,17 +289,28 @@ func openSQLite(path string, now time.Time) (*sql.DB, error) {
 	if err := f.Close(); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	// 트랜잭션을 시작할 때 쓰기 잠금. 같은 파일을 여는 프로세스가 둘일 때(관리자 화면 분리) 읽은 뒤에 쓰는 스키마 생성과 이전이 실패하지 않음.
+	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate")
 	if err != nil {
 		return nil, err
 	}
 	// 연결 하나로 모든 트랜잭션을 직렬화.
 	db.SetMaxOpenConns(1)
-	if err := initSchema(db, now); err != nil {
+	err = initSchema(db, now)
+	// 새 파일의 WAL 전환에는 busy_timeout 이 적용되지 않아, 동시에 처음 여는 프로세스가 있으면 다시 시도.
+	for deadline := time.Now().Add(5 * time.Second); busy(err) && time.Now().Before(deadline); err = initSchema(db, now) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("database %s: %w", path, err)
 	}
 	return db, nil
+}
+
+func busy(err error) bool {
+	var e *sqlite.Error
+	return errors.As(err, &e) && e.Code()&0xff == sqlite3.SQLITE_BUSY
 }
 
 // initSchema 는 빈 파일에 스키마를 생성하고 옛 버전의 파일을 이전. 둘 다 한 트랜잭션.

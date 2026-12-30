@@ -97,6 +97,17 @@ CREATE TABLE keys (
 	last_used_at BIGINT,
 	revoked_at   BIGINT
 );
+CREATE TABLE sessions (
+	hash       TEXT PRIMARY KEY,
+	expires_at BIGINT NOT NULL
+);
+CREATE TABLE api_state (
+	id             BIGINT PRIMARY KEY CHECK (id = 1),
+	configured     BOOLEAN NOT NULL,
+	fallback       BOOLEAN NOT NULL,
+	next_check     BIGINT,
+	auth_failed_at BIGINT
+);
 CREATE TABLE squidward_schema (version BIGINT NOT NULL);`
 
 // isPostgres 는 source 가 파일 경로가 아닌 접속 URL 인지.

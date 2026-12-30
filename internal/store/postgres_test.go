@@ -87,20 +87,6 @@ func TestPostgres(t *testing.T) {
 		name  string
 		check func(t *testing.T, source string)
 	}{
-		{"동시에 처음 시작해도 모두 성공", func(t *testing.T, source string) {
-			var wg sync.WaitGroup
-			for range 8 {
-				wg.Go(func() {
-					s, err := Open(source, options)
-					if err != nil {
-						t.Error(err)
-						return
-					}
-					s.Close()
-				})
-			}
-			wg.Wait()
-		}},
 		{"여러 Store 가 같은 작업을 두 번 배정하지 않고, 연결은 Store 마다 2개 이하", func(t *testing.T, source string) {
 			const jobs, stores = 40, 4
 			source = withParam(t, source, "application_name", t.Name()[len(t.Name())-20:])

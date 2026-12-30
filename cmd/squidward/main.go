@@ -62,7 +62,7 @@ func run(args []string) error {
 
 func runServer(ctx context.Context, args []string, log *slog.Logger) error {
 	fs := flag.NewFlagSet("server", flag.ExitOnError)
-	addr := fs.String("addr", "127.0.0.1:8080", "listen address")
+	addr := fs.String("addr", "127.0.0.1:8080", "job API listen address, empty to run the admin UI only")
 	adminAddr := fs.String("admin-addr", "127.0.0.1:8081", "admin UI listen address, empty to disable")
 	db := fs.String("db", "squidward.db", "SQLite database file, ignored when "+databaseURLEnv+" is set")
 	var opts store.Options
@@ -77,11 +77,16 @@ func runServer(ctx context.Context, args []string, log *slog.Logger) error {
 	if opts.Lease <= 0 || opts.TTL <= 0 || opts.MaxAttempts <= 0 {
 		return errors.New("lease, ttl and max-attempts must be positive")
 	}
+	if *addr == "" && *adminAddr == "" {
+		return errors.New("--addr and --admin-addr must not both be empty")
+	}
+	// 관리자 화면만 실행하는 프로세스는 작업 API 도 API 처리도 없음.
+	jobAPI := *addr != ""
 	cfg.WorkerToken = os.Getenv(workerTokenEnv)
-	if key := strings.TrimSpace(os.Getenv(apiKeyEnv)); key != "" {
+	if key := strings.TrimSpace(os.Getenv(apiKeyEnv)); key != "" && jobAPI {
 		cfg.API = anthropic.New(key, *apiURL)
 	}
-	if cfg.WorkerToken == "" && cfg.API == nil {
+	if jobAPI && cfg.WorkerToken == "" && cfg.API == nil {
 		return fmt.Errorf("%s or %s must be set", workerTokenEnv, apiKeyEnv)
 	}
 	adminCfg := admin.Config{Token: os.Getenv(adminTokenEnv), WorkerToken: cfg.WorkerToken}
@@ -100,33 +105,37 @@ func runServer(ctx context.Context, args []string, log *slog.Logger) error {
 	if err := warnWithoutKey(ctx, st, log); err != nil {
 		return err
 	}
-	handler, err := server.New(st, cfg, log)
-	if err != nil {
-		return err
+	var listeners []listener
+	var jobs *server.Server
+	if jobAPI {
+		if jobs, err = server.New(st, cfg, log); err != nil {
+			return err
+		}
+		if cfg.API != nil {
+			log.Info("claude api enabled", "concurrency", cfg.Concurrency)
+		}
+		listeners = append(listeners, listener{"listening", *addr, jobs})
 	}
-	if cfg.API != nil {
-		log.Info("claude api enabled", "concurrency", cfg.Concurrency)
-	}
-	listeners := []listener{{"listening", *addr, handler}}
 	if *adminAddr != "" {
-		adminCfg.API = handler.APIState
 		ui, err := admin.New(st, adminCfg, log)
 		if err != nil {
 			return err
 		}
 		listeners = append(listeners, listener{"admin listening", *adminAddr, ui})
 	}
-	runCtx, stopRun := context.WithCancel(ctx)
-	ran := make(chan struct{})
-	go func() {
-		defer close(ran)
-		handler.Run(runCtx)
-	}()
-	// st.Close 보다 먼저 실행되어, 하던 작업을 반납한 뒤 DB 를 닫음.
-	defer func() {
-		stopRun()
-		<-ran
-	}()
+	if jobs != nil {
+		runCtx, stopRun := context.WithCancel(ctx)
+		ran := make(chan struct{})
+		go func() {
+			defer close(ran)
+			jobs.Run(runCtx)
+		}()
+		// st.Close 보다 먼저 실행되어, 하던 작업을 반납한 뒤 DB 를 닫음.
+		defer func() {
+			stopRun()
+			<-ran
+		}()
+	}
 	return serve(ctx, log, listeners)
 }
 

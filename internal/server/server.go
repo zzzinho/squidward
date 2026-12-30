@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -57,6 +58,10 @@ type Server struct {
 	concurrency int
 	// upstream 은 API 가 없으면 nil.
 	upstream *upstream
+	// publishing 은 늦게 끝난 기록이 새 상태를 덮지 않도록 상태를 읽고 쓰는 것을 한 번에 하나씩.
+	publishing sync.Mutex
+	// published 는 마지막으로 기록에 성공한 API 처리 상태. nil 이면 없음.
+	published *store.APIState
 	// wake 는 stream 별 새 작업의 신호. API 처리가 다음 확인을 기다리지 않고 시작.
 	wake map[bool]chan struct{}
 }
@@ -90,14 +95,6 @@ func New(st *store.Store, cfg Config, log *slog.Logger) (*Server, error) {
 	mux.Handle("POST /v1/worker/jobs/{id}/chunk", worker(s.chunk))
 	mux.Handle("POST /v1/worker/jobs/{id}/finish", worker(s.seen(s.finish)))
 	return s, nil
-}
-
-// APIState 는 API 처리의 현재 상태.
-func (s *Server) APIState() APIState {
-	if s.upstream == nil {
-		return APIState{}
-	}
-	return s.upstream.state()
 }
 
 func requireToken(token string) func(http.HandlerFunc) http.Handler {

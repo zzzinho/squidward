@@ -302,3 +302,45 @@ func TestListPreview(t *testing.T) {
 		})
 	}
 }
+
+func TestSessions(t *testing.T) {
+	const ttl = time.Hour
+	tests := []struct {
+		name  string
+		then  func(t *testing.T, h *harness)
+		found bool
+	}{
+		{"저장한 세션은 만료 시각을 반환", func(*testing.T, *harness) {}, true},
+		{"삭제한 세션은 없음", func(t *testing.T, h *harness) {
+			if err := h.s.DeleteSession(context.Background(), "a"); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"만료된 세션은 다음 로그인에서 삭제", func(t *testing.T, h *harness) {
+			h.now = h.now.Add(ttl)
+			if err := h.s.CreateSession(context.Background(), "b", h.now.Add(ttl)); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"만료 전의 세션은 다른 로그인에도 유지", func(t *testing.T, h *harness) {
+			h.now = h.now.Add(ttl - time.Second)
+			if err := h.s.CreateSession(context.Background(), "b", h.now.Add(ttl)); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			expires := h.now.Add(ttl)
+			if err := h.s.CreateSession(context.Background(), "a", expires); err != nil {
+				t.Fatal(err)
+			}
+			tt.then(t, h)
+			got, err := h.s.SessionExpiry(context.Background(), "a")
+			if err != nil || got.Equal(expires) != tt.found || got.IsZero() == tt.found {
+				t.Errorf("expiry = %v, %v", got, err)
+			}
+		})
+	}
+}
