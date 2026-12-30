@@ -2,10 +2,10 @@ package store
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 
 	"github.com/zzzinho/squidward/internal/api"
+	"github.com/zzzinho/squidward/internal/store/storetest"
 )
 
 // queue 는 프롬프트를 이름 삼아 작업을 구분하는 harness.
@@ -127,7 +127,7 @@ func TestClaimTakesTurnsAmongCallers(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			q := &queue{t: t, path: filepath.Join(t.TempDir(), "jobs.db"), claims: map[string]*api.Claim{}}
+			q := &queue{t: t, path: storetest.Source(t), claims: map[string]*api.Claim{}}
 			q.open()
 			t.Cleanup(func() { q.s.Close() })
 			for _, o := range tt.ops {

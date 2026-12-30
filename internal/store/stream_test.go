@@ -248,7 +248,11 @@ func TestMigrate(t *testing.T) {
 		check func(t *testing.T, s *Store)
 	}{
 		{"새로 만든 파일과 같은 스키마", func(t *testing.T, s *Store) {
-			fresh := newHarness(t).s
+			fresh, err := Open(filepath.Join(t.TempDir(), "fresh.db"), Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fresh.Close()
 			if got, want := describe(t, s.db), describe(t, fresh.db); !slices.Equal(got, want) {
 				t.Errorf("migrated:\n%s\nfresh:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 			}

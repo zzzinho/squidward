@@ -4,11 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/zzzinho/squidward/internal/api"
+	"github.com/zzzinho/squidward/internal/store/storetest"
 )
 
 // seed 는 완료 작업(시도 1회씩)과 대기 작업을 callers 에 고르게 생성.
@@ -24,12 +24,12 @@ func seed(b *testing.B, s *Store, done, queued, callers int) {
 		finished := sql.NullInt64{Int64: now, Valid: status == api.Succeeded}
 		if _, err := tx.Exec(`
 			INSERT INTO jobs (id, caller, request_hash, model, system, prompt, status, created_at, queued_at, expires_at, finished_at)
-			VALUES (?, ?, '', 'm', '', ?, ?, ?, ?, ?, ?)`,
+			VALUES ($1, $2, '', 'm', '', $3, $4, $5, $6, $7, $8)`,
 			id, fmt.Sprintf("caller%d", i%callers), "prompt of about a few dozen bytes", status, now, now, now+int64(time.Hour), finished); err != nil {
 			b.Fatal(err)
 		}
 		if status == api.Succeeded {
-			if _, err := tx.Exec(`INSERT INTO attempts (job_id, worker_name, started_at, ended_at, kind) VALUES (?, 'w', ?, ?, 'success')`, id, now, now); err != nil {
+			if _, err := tx.Exec(`INSERT INTO attempts (job_id, worker_name, started_at, ended_at, kind) VALUES ($1, 'w', $2, $3, 'success')`, id, now, now); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -43,6 +43,12 @@ func seed(b *testing.B, s *Store, done, queued, callers int) {
 	if err := tx.Commit(); err != nil {
 		b.Fatal(err)
 	}
+	// 대량 등록 직후에는 PostgreSQL 의 통계가 비어 있음. 운영 중에는 autovacuum 이 갱신.
+	if s.dialect.lock != "" {
+		if _, err := s.db.Exec(`ANALYZE jobs, attempts`); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 // BenchmarkClaim 은 쌓인 작업에서의 배정 한 건. 반납 시간은 제외해 대기 수를 유지.
@@ -51,7 +57,7 @@ func BenchmarkClaim(b *testing.B) {
 		{0, 1, 1}, {50000, 5000, 3}, {50000, 5000, 100},
 	} {
 		b.Run(fmt.Sprintf("done=%d/queued=%d/callers=%d", size.done, size.queued, size.callers), func(b *testing.B) {
-			s, err := Open(filepath.Join(b.TempDir(), "jobs.db"), Options{Lease: time.Hour, TTL: time.Hour, MaxAttempts: 3})
+			s, err := Open(storetest.Source(b), Options{Lease: time.Hour, TTL: time.Hour, MaxAttempts: 3})
 			if err != nil {
 				b.Fatal(err)
 			}

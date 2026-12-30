@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/zzzinho/squidward/internal/llm"
 	"github.com/zzzinho/squidward/internal/server"
 	"github.com/zzzinho/squidward/internal/store"
+	"github.com/zzzinho/squidward/internal/store/storetest"
 )
 
 // withoutStreamJobs 는 stream 통로에 배정할 작업이 없는 상황. 실제 서버의 claim 은 long poll.
@@ -87,7 +87,7 @@ func TestRun(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			st, err := store.Open(filepath.Join(t.TempDir(), "jobs.db"), store.Options{Lease: time.Minute, TTL: time.Hour, MaxAttempts: 3})
+			st, err := store.Open(storetest.Source(t), store.Options{Lease: time.Minute, TTL: time.Hour, MaxAttempts: 3})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -137,7 +137,7 @@ func TestRunReports(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			st, err := store.Open(filepath.Join(t.TempDir(), "jobs.db"), store.Options{Lease: time.Minute, TTL: time.Hour, MaxAttempts: 3})
+			st, err := store.Open(storetest.Source(t), store.Options{Lease: time.Minute, TTL: time.Hour, MaxAttempts: 3})
 			if err != nil {
 				t.Fatal(err)
 			}

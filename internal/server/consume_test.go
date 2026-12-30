@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -17,9 +16,10 @@ import (
 	fake "github.com/zzzinho/squidward/internal/anthropic/anthropictest"
 	"github.com/zzzinho/squidward/internal/api"
 	"github.com/zzzinho/squidward/internal/store"
+	"github.com/zzzinho/squidward/internal/store/storetest"
 )
 
-const recheck = 300 * time.Millisecond
+const recheck = time.Second
 
 var (
 	lowCredit = fake.Failure{Status: 400, Type: "invalid_request_error", Message: "Your credit balance is too low to access the Anthropic API."}
@@ -85,7 +85,7 @@ func newAPILive(t *testing.T, reply http.HandlerFunc) *apiLive {
 	upstream := &fakeAPI{reply: reply}
 	api := httptest.NewServer(upstream)
 	t.Cleanup(api.Close)
-	st, err := store.Open(filepath.Join(t.TempDir(), "jobs.db"), defaults)
+	st, err := store.Open(storetest.Source(t), defaults)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -429,7 +429,7 @@ func TestNewConfig(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			st, err := store.Open(filepath.Join(t.TempDir(), "jobs.db"), defaults)
+			st, err := store.Open(storetest.Source(t), defaults)
 			if err != nil {
 				t.Fatal(err)
 			}

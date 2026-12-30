@@ -28,6 +28,8 @@ const (
 	adminTokenEnv  = "SQUIDWARD_ADMIN_TOKEN"
 	// apiKeyEnv 는 전용 이름. ANTHROPIC_API_KEY 는 다른 용도의 키로 과금될 수 있어 읽지 않음.
 	apiKeyEnv = "SQUIDWARD_ANTHROPIC_API_KEY"
+	// databaseURLEnv 는 비밀번호가 프로세스 인자에 드러나지 않도록 환경 변수로만 받음.
+	databaseURLEnv = "SQUIDWARD_DATABASE_URL"
 )
 
 func main() {
@@ -62,7 +64,7 @@ func runServer(ctx context.Context, args []string, log *slog.Logger) error {
 	fs := flag.NewFlagSet("server", flag.ExitOnError)
 	addr := fs.String("addr", "127.0.0.1:8080", "listen address")
 	adminAddr := fs.String("admin-addr", "127.0.0.1:8081", "admin UI listen address, empty to disable")
-	db := fs.String("db", "squidward.db", "SQLite database file")
+	db := fs.String("db", "squidward.db", "SQLite database file, ignored when "+databaseURLEnv+" is set")
 	var opts store.Options
 	fs.DurationVar(&opts.Lease, "lease", 2*time.Minute, "lease duration")
 	fs.DurationVar(&opts.TTL, "ttl", 24*time.Hour, "expiry of queued jobs")
@@ -86,7 +88,11 @@ func runServer(ctx context.Context, args []string, log *slog.Logger) error {
 	if *adminAddr != "" && adminCfg.Token == "" {
 		return fmt.Errorf("%s must be set, or disable the admin UI with --admin-addr=\"\"", adminTokenEnv)
 	}
-	st, err := store.Open(*db, opts)
+	source, err := database(*db)
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(source, opts)
 	if err != nil {
 		return err
 	}
@@ -122,6 +128,20 @@ func runServer(ctx context.Context, args []string, log *slog.Logger) error {
 		<-ran
 	}()
 	return serve(ctx, log, listeners)
+}
+
+// database 는 store.Open 의 source. 오류에는 값을 싣지 않음.
+func database(file string) (string, error) {
+	url := os.Getenv(databaseURLEnv)
+	switch {
+	case url == "" && strings.Contains(file, "://"):
+		return "", fmt.Errorf("--db takes a file path: set %s for PostgreSQL", databaseURLEnv)
+	case url == "":
+		return file, nil
+	case !strings.HasPrefix(url, "postgres://") && !strings.HasPrefix(url, "postgresql://"):
+		return "", fmt.Errorf("%s must start with postgres:// or postgresql://", databaseURLEnv)
+	}
+	return url, nil
 }
 
 // warnWithoutKey 는 유효한 API 키가 없는 서버의 다음 할 일 안내.

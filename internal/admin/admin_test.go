@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/zzzinho/squidward/internal/api"
 	"github.com/zzzinho/squidward/internal/server"
 	"github.com/zzzinho/squidward/internal/store"
+	"github.com/zzzinho/squidward/internal/store/storetest"
 )
 
 const evil = `<script>alert("x")</script>`
@@ -30,7 +30,7 @@ type harness struct {
 func newHarness(t *testing.T) *harness {
 	h := &harness{t: t, now: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
 	now := func() time.Time { return h.now }
-	st, err := store.Open(filepath.Join(t.TempDir(), "jobs.db"), store.Options{Lease: time.Minute, TTL: time.Hour, MaxAttempts: 3, Now: now})
+	st, err := store.Open(storetest.Source(t), store.Options{Lease: time.Minute, TTL: time.Hour, MaxAttempts: 3, Now: now})
 	if err != nil {
 		t.Fatal(err)
 	}

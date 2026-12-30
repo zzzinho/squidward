@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http/httptest"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/zzzinho/squidward/internal/llm"
 	"github.com/zzzinho/squidward/internal/server"
 	"github.com/zzzinho/squidward/internal/store"
+	"github.com/zzzinho/squidward/internal/store/storetest"
 )
 
 // envRunner 는 실행 환경이 사라졌다 돌아오는 실행부. downs 는 남은 Prepare 실패 횟수.
@@ -58,7 +58,7 @@ func TestRunWaitsForEnvironment(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			st, err := store.Open(filepath.Join(t.TempDir(), "jobs.db"), store.Options{Lease: time.Minute, TTL: time.Hour, MaxAttempts: 1})
+			st, err := store.Open(storetest.Source(t), store.Options{Lease: time.Minute, TTL: time.Hour, MaxAttempts: 1})
 			if err != nil {
 				t.Fatal(err)
 			}

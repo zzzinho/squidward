@@ -6,13 +6,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/zzzinho/squidward/internal/api"
 	"github.com/zzzinho/squidward/internal/store"
+	"github.com/zzzinho/squidward/internal/store/storetest"
 )
 
 // fixture 의 keys 는 표의 자리표시자에 대응하는 발급된 키. caller 와 second 는 같은 프로그램.
@@ -27,7 +27,7 @@ func newServer(t *testing.T) fixture {
 }
 
 func newServerWith(t *testing.T, opts store.Options) fixture {
-	st, err := store.Open(filepath.Join(t.TempDir(), "jobs.db"), opts)
+	st, err := store.Open(storetest.Source(t), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,6 +101,17 @@ func TestRequests(t *testing.T) {
 		{"없는 작업의 chunk 는 409", "POST", "/v1/worker/jobs/x/chunk", "worker", "", `{"lease_token":"t","offset":0,"text":"a"}`, 409},
 		{"두 번째 호출자의 토큰으로 등록", "POST", "/v1/jobs", "other", "", job, 202},
 		{"다른 호출자가 쓴 멱등 키와 다른 내용은 새 작업", "POST", "/v1/jobs", "other", "used", `{"model":"m","prompt":"other"}`, 202},
+		{"NUL 이 든 prompt 는 거절", "POST", "/v1/jobs", "caller", "", `{"model":"m","prompt":"a\u0000b"}`, 400},
+		{"NUL 이 든 system 은 거절", "POST", "/v1/jobs", "caller", "", `{"model":"m","system":"\u0000","prompt":"p"}`, 400},
+		{"NUL 이 든 멱등 키는 거절", "POST", "/v1/jobs", "caller", "a\x00b", job, 400},
+		{"UTF-8 이 아닌 prompt 는 거절", "POST", "/v1/jobs", "caller", "", "{\"model\":\"m\",\"prompt\":\"a\xff\"}", 400},
+		{"UTF-8 이 아닌 json_schema 는 거절", "POST", "/v1/jobs", "caller", "", "{\"model\":\"m\",\"prompt\":\"p\",\"json_schema\":{\"title\":\"\xff\"}}", 400},
+		{"UTF-8 이 아닌 멱등 키는 거절", "POST", "/v1/jobs", "caller", "a\xff", job, 400},
+		{"NUL 이 든 작업 ID 의 조회는 404", "GET", "/v1/jobs/%00", "caller", "", "", 404},
+		{"UTF-8 이 아닌 작업 ID 의 스트림은 404", "GET", "/v1/jobs/%ff/stream", "caller", "", "", 404},
+		{"NUL 이 든 작업 ID 와 임대 토큰의 finish 는 409", "POST", "/v1/worker/jobs/%00/finish", "worker", "", `{"lease_token":"\u0000","outcome":{"kind":"success"}}`, 409},
+		{"NUL 이 든 임대 토큰의 heartbeat 는 409", "POST", "/v1/worker/jobs/x/heartbeat", "worker", "", `{"lease_token":"\u0000"}`, 409},
+		{"NUL 이 든 워커 보고는 저장", "POST", "/v1/worker/status", "worker", "", `{"id":"w\u0000","name":"\u0000","version":"v","state":"idle","reason":"\u0000"}`, 204},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

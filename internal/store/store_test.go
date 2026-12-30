@@ -3,11 +3,12 @@ package store
 import (
 	"context"
 	"errors"
-	"path/filepath"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/zzzinho/squidward/internal/api"
+	"github.com/zzzinho/squidward/internal/store/storetest"
 )
 
 const blog, report api.Caller = "blog", "report"
@@ -22,7 +23,7 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	h := &harness{t: t, now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
-	s, err := Open(filepath.Join(t.TempDir(), "jobs.db"), Options{
+	s, err := Open(storetest.Source(t), Options{
 		Lease: 2 * time.Minute, TTL: 24 * time.Hour, MaxAttempts: 3,
 		Now: func() time.Time { return h.now },
 	})
@@ -119,7 +120,7 @@ func TestTransitions(t *testing.T) {
 				t.Fatal(err)
 			}
 			var attempts int
-			if err := h.s.db.QueryRow(`SELECT attempts FROM jobs WHERE id = ?`, h.id).Scan(&attempts); err != nil {
+			if err := h.s.db.QueryRow(`SELECT attempts FROM jobs WHERE id = $1`, h.id).Scan(&attempts); err != nil {
 				t.Fatal(err)
 			}
 			if job.Status != tt.status || job.Reason != tt.reason || attempts != tt.attempts {
@@ -159,6 +160,42 @@ func TestCreateIdempotency(t *testing.T) {
 			}
 			if err == nil && (got == id) != tt.sameID {
 				t.Errorf("same id = %v, want %v", got == id, tt.sameID)
+			}
+		})
+	}
+}
+
+// 워커가 보고한 글은 저장할 수 없는 글자를 바꿔 작업을 끝냄. 거절하면 같은 작업이 다시 실행됨.
+func TestFinishStoresUnstorableText(t *testing.T) {
+	const bad, stored = "a\x00b\xffc", "a\uFFFDb\uFFFDc"
+	tests := []struct {
+		name    string
+		outcome api.Outcome
+		result  string
+		reason  string
+	}{
+		{"결과의 NUL 과 잘못된 UTF-8 은 U+FFFD", api.Outcome{Kind: api.Success, Result: bad}, stored, ""},
+		{"structured_output 의 잘못된 바이트도 U+FFFD", api.Outcome{Kind: api.Success, StructuredOutput: []byte(`"` + bad + `"`)}, "", ""},
+		{"실패 이유의 NUL 과 잘못된 UTF-8 은 U+FFFD", api.Outcome{Kind: api.TaskError, Reason: bad}, "", stored},
+		{"정수 범위를 넘는 토큰 수도 저장", api.Outcome{Kind: api.TaskError, InputTokens: math.MaxInt, OutputTokens: math.MaxInt}, "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			claim(h)
+			if _, err := h.s.Finish(context.Background(), h.id, h.leases[0], tt.outcome); err != nil {
+				t.Fatal(err)
+			}
+			d, err := h.s.Detail(context.Background(), h.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := ""
+			if d.Result != nil {
+				result = *d.Result
+			}
+			if result != tt.result || d.Reason != tt.reason || d.FinishedAt.IsZero() {
+				t.Errorf("got %q %q (%s), want %q %q", result, d.Reason, d.Status, tt.result, tt.reason)
 			}
 		})
 	}

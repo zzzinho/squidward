@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -36,9 +37,27 @@ type Options struct {
 }
 
 type Store struct {
-	db   *sql.DB
-	opts Options
+	db      *sql.DB
+	opts    Options
+	dialect dialect
 }
+
+// dialect 는 두 DB 에서 다를 수밖에 없는 부분. SQL 문장의 나머지는 한 벌.
+type dialect struct {
+	// lock 은 트랜잭션의 첫 문장. 빈 값이면 연결 하나가 직렬화.
+	lock      string
+	txOptions *sql.TxOptions
+	// expiry 는 만료 확인이 쓸 색인의 지정. SQLite 전용 문법.
+	expiry string
+	// like 는 영문 대소문자를 무시하는 부분 일치 연산자.
+	like string
+}
+
+var (
+	sqliteDialect = dialect{expiry: "INDEXED BY jobs_expiry", like: "LIKE"}
+	// 다른 격리 수준이면 잠금을 기다리기 전의 상태를 읽어 직렬화가 깨짐.
+	postgresDialect = dialect{lock: postgresLock, txOptions: &sql.TxOptions{Isolation: sql.LevelReadCommitted}, like: "ILIKE"}
+)
 
 // State 는 로그에 남겨도 되는 작업 정보. Status 는 Finish 에서만 설정.
 type State struct {
@@ -224,10 +243,23 @@ CREATE TABLE keys (
 	revoked_at   INTEGER
 );`
 
-func Open(path string, opts Options) (*Store, error) {
+// Open 의 source 는 SQLite 파일 경로, 또는 postgres:// 나 postgresql:// 로 시작하는 접속 URL.
+func Open(source string, opts Options) (*Store, error) {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
+	open, d := openSQLite, sqliteDialect
+	if isPostgres(source) {
+		open, d = func(url string, _ time.Time) (*sql.DB, error) { return openPostgres(url) }, postgresDialect
+	}
+	db, err := open(source, opts.Now())
+	if err != nil {
+		return nil, err
+	}
+	return &Store{db: db, opts: opts, dialect: d}, nil
+}
+
+func openSQLite(path string, now time.Time) (*sql.DB, error) {
 	// 프롬프트가 평문으로 저장되므로 소유자 전용 권한.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -242,11 +274,11 @@ func Open(path string, opts Options) (*Store, error) {
 	}
 	// 연결 하나로 모든 트랜잭션을 직렬화.
 	db.SetMaxOpenConns(1)
-	if err := initSchema(db, opts.Now()); err != nil {
+	if err := initSchema(db, now); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("database %s: %w", path, err)
 	}
-	return &Store{db: db, opts: opts}, nil
+	return db, nil
 }
 
 // initSchema 는 빈 파일에 스키마를 생성하고 옛 버전의 파일을 이전. 둘 다 한 트랜잭션.
@@ -289,11 +321,17 @@ func (s *Store) Close() error { return s.db.Close() }
 
 // tx 는 지난 임대와 만료를 먼저 반영한 트랜잭션 안에서 fn 실행.
 func (s *Store) tx(ctx context.Context, fn func(tx *sql.Tx, now time.Time) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(ctx, s.dialect.txOptions)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if s.dialect.lock != "" {
+		if _, err := tx.ExecContext(ctx, s.dialect.lock); err != nil {
+			return fmt.Errorf("lock: %w", err)
+		}
+	}
+	// 잠금을 기다린 뒤의 시각. 기다린 만큼 앞선 시각으로 임대를 판단하지 않기 위함.
 	now := s.opts.Now()
 	if err := s.sweep(ctx, tx, now); err != nil {
 		return fmt.Errorf("sweep: %w", err)
@@ -309,26 +347,26 @@ func (s *Store) sweep(ctx context.Context, tx *sql.Tx, now time.Time) error {
 	exhausted := fmt.Sprintf("%d회 시도 소진: 임대 만료", s.opts.MaxAttempts)
 	// 임대 만료도 시도 하나의 끝. 작업 상태를 바꾸기 전에 반영.
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE attempts SET kind = ?, reason = '임대 만료',
+		UPDATE attempts SET kind = $1, reason = '임대 만료',
 			ended_at = (SELECT lease_until FROM jobs WHERE jobs.id = attempts.job_id)
-		WHERE ended_at IS NULL AND job_id IN (SELECT id FROM jobs WHERE status = 'running' AND lease_until <= ?)`,
+		WHERE ended_at IS NULL AND job_id IN (SELECT id FROM jobs WHERE status = 'running' AND lease_until <= $2)`,
 		LeaseExpired, now.UnixNano()); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `
 		UPDATE jobs SET
 			attempts = attempts + 1,
-			finished_at = CASE WHEN attempts + 1 >= ? THEN lease_until END,
-			status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'queued' END,
-			reason = CASE WHEN attempts + 1 >= ? THEN ? ELSE '임대 만료' END,
+			finished_at = CASE WHEN attempts + 1 >= $1 THEN lease_until END,
+			status = CASE WHEN attempts + 1 >= $1 THEN 'failed' ELSE 'queued' END,
+			reason = CASE WHEN attempts + 1 >= $1 THEN $2 ELSE '임대 만료' END,
 			lease_token = NULL, lease_until = NULL
-		WHERE status = 'running' AND lease_until <= ?`,
-		s.opts.MaxAttempts, s.opts.MaxAttempts, s.opts.MaxAttempts, exhausted, now.UnixNano())
+		WHERE status = 'running' AND lease_until <= $3`,
+		s.opts.MaxAttempts, exhausted, now.UnixNano())
 	if err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx,
-		`UPDATE jobs INDEXED BY jobs_expiry SET status = 'failed', reason = 'expired', finished_at = expires_at WHERE status = 'queued' AND expires_at <= ?`,
+		`UPDATE jobs `+s.dialect.expiry+` SET status = 'failed', reason = 'expired', finished_at = expires_at WHERE status = 'queued' AND expires_at <= $1`,
 		now.UnixNano())
 	return err
 }
@@ -343,7 +381,7 @@ func (s *Store) Create(ctx context.Context, caller api.Caller, req api.JobReques
 	err = s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
 		if key != "" {
 			var oldHash string
-			err := tx.QueryRowContext(ctx, `SELECT id, request_hash FROM jobs WHERE caller = ? AND idempotency_key = ?`, caller, key).Scan(&id, &oldHash)
+			err := tx.QueryRowContext(ctx, `SELECT id, request_hash FROM jobs WHERE caller = $1 AND idempotency_key = $2`, caller, key).Scan(&id, &oldHash)
 			switch {
 			case err == nil && oldHash != hash:
 				return ErrKeyConflict
@@ -356,7 +394,7 @@ func (s *Store) Create(ctx context.Context, caller api.Caller, req api.JobReques
 		id = rand.Text()
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO jobs (id, caller, idempotency_key, request_hash, model, system, prompt, json_schema, stream, status, created_at, queued_at, expires_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $11, $12)`,
 			id, caller, sql.NullString{String: key, Valid: key != ""}, hash, req.Model, req.System, req.Prompt, []byte(req.JSONSchema), req.Stream,
 			now.UnixNano(), now.UnixNano(), now.Add(s.opts.TTL).UnixNano())
 		return err
@@ -369,6 +407,7 @@ func (s *Store) Create(ctx context.Context, caller api.Caller, req api.JobReques
 
 // Get 은 caller 의 작업만 조회. 다른 호출자의 작업은 없는 작업과 같은 ErrNotFound.
 func (s *Store) Get(ctx context.Context, caller api.Caller, id string) (api.Job, error) {
+	id = clean(id)
 	var job api.Job
 	err := s.tx(ctx, func(tx *sql.Tx, _ time.Time) error {
 		var result sql.NullString
@@ -376,8 +415,8 @@ func (s *Store) Get(ctx context.Context, caller api.Caller, id string) (api.Job,
 		// 작업을 끝낸 시도만 끝난 시각이 작업과 같음. 반납한 작업과 시도 없이 끝난 작업은 해당 없음.
 		err := tx.QueryRowContext(ctx, `
 			SELECT status, result, structured_output, reason,
-				COALESCE((SELECT source FROM attempts WHERE job_id = jobs.id AND ended_at = jobs.finished_at), '')
-			FROM jobs WHERE id = ? AND caller = ?`, id, caller).
+				COALESCE((SELECT source FROM attempts WHERE job_id = jobs.id AND ended_at = jobs.finished_at ORDER BY rowid DESC LIMIT 1), '')
+			FROM jobs WHERE id = $1 AND caller = $2`, id, caller).
 			Scan(&job.Status, &result, &structured, &job.Reason, &job.Source)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
@@ -410,10 +449,10 @@ const nextJobRow = `
 	LEFT JOIN turns t ON t.stream = {stream} AND t.caller = waiting.caller
 	ORDER BY COALESCE(t.seq, 0), j.created_at, j.rowid LIMIT 1`
 
-// nextJobRows 는 stream 별 nextJobRow. 값을 바인딩하면 문장 컴파일 시간이 두 배라 상수로 넣음.
+// nextJobRows 는 stream 별 nextJobRow. 값을 바인딩하면 SQLite 의 문장 컴파일 시간이 두 배라 상수로 넣음.
 var nextJobRows = map[bool]string{
-	false: strings.ReplaceAll(nextJobRow, "{stream}", "0"),
-	true:  strings.ReplaceAll(nextJobRow, "{stream}", "1"),
+	false: strings.ReplaceAll(nextJobRow, "{stream}", "FALSE"),
+	true:  strings.ReplaceAll(nextJobRow, "{stream}", "TRUE"),
 }
 
 // Claim 은 queued 작업 중 stream 이 같은 것 하나를 임대. 없으면 nil.
@@ -431,6 +470,7 @@ func (s *Store) ClaimAPI(ctx context.Context, stream bool) (*api.Claim, State, e
 func (s *Store) LeaseDuration() time.Duration { return s.opts.Lease }
 
 func (s *Store) claim(ctx context.Context, stream bool, workerID string, source api.Source) (*api.Claim, State, error) {
+	workerID = clean(workerID)
 	var claim *api.Claim
 	var state State
 	err := s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
@@ -445,7 +485,7 @@ func (s *Store) claim(ctx context.Context, stream bool, workerID string, source 
 		}
 		var jsonSchema []byte
 		if err := tx.QueryRowContext(ctx, `
-			UPDATE jobs SET status = 'running', lease_token = ?, lease_until = ? WHERE rowid = ?
+			UPDATE jobs SET status = 'running', lease_token = $1, lease_until = $2 WHERE rowid = $3
 			RETURNING id, caller, model, system, prompt, json_schema, stream, attempts`,
 			c.LeaseToken, now.Add(s.opts.Lease).UnixNano(), row).
 			Scan(&c.ID, &c.Caller, &c.Request.Model, &c.Request.System, &c.Request.Prompt, &jsonSchema, &c.Request.Stream, &state.Attempts); err != nil {
@@ -453,13 +493,13 @@ func (s *Store) claim(ctx context.Context, stream bool, workerID string, source 
 		}
 		// 시각 대신 순번. 시계가 되돌아가거나 같은 값이어도 차례가 유지됨.
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO turns (stream, caller, seq) VALUES (?, ?, (SELECT COALESCE(max(seq), 0) + 1 FROM turns))
+			INSERT INTO turns (stream, caller, seq) VALUES ($1, $2, (SELECT COALESCE(max(seq), 0) + 1 FROM turns))
 			ON CONFLICT (stream, caller) DO UPDATE SET seq = excluded.seq`, stream, c.Caller); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO attempts (job_id, worker_name, started_at, source)
-			VALUES (?, COALESCE((SELECT name FROM workers WHERE id = ?), ''), ?, ?)`,
+			VALUES ($1, COALESCE((SELECT name FROM workers WHERE id = $2), ''), $3, $4)`,
 			c.ID, workerID, now.UnixNano(), source); err != nil {
 			return err
 		}
@@ -478,8 +518,8 @@ func (s *Store) claim(ctx context.Context, stream bool, workerID string, source 
 func (s *Store) Lease(ctx context.Context, id, token string) (time.Time, error) {
 	var until int64
 	err := s.db.QueryRowContext(ctx,
-		`SELECT lease_until FROM jobs WHERE id = ? AND status = 'running' AND lease_token = ? AND lease_until > ?`,
-		id, token, s.opts.Now().UnixNano()).Scan(&until)
+		`SELECT lease_until FROM jobs WHERE id = $1 AND status = 'running' AND lease_token = $2 AND lease_until > $3`,
+		clean(id), clean(token), s.opts.Now().UnixNano()).Scan(&until)
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, ErrLeaseLost
 	}
@@ -490,9 +530,10 @@ func (s *Store) Lease(ctx context.Context, id, token string) (time.Time, error) 
 }
 
 func (s *Store) Heartbeat(ctx context.Context, id, token string) error {
+	id, token = clean(id), clean(token)
 	return s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
 		res, err := tx.ExecContext(ctx,
-			`UPDATE jobs SET lease_until = ? WHERE id = ? AND status = 'running' AND lease_token = ?`,
+			`UPDATE jobs SET lease_until = $1 WHERE id = $2 AND status = 'running' AND lease_token = $3`,
 			now.Add(s.opts.Lease).UnixNano(), id, token)
 		if err != nil {
 			return err
@@ -509,10 +550,16 @@ func (s *Store) Heartbeat(ctx context.Context, id, token string) error {
 }
 
 func (s *Store) Finish(ctx context.Context, id, token string, o api.Outcome) (State, error) {
+	id, token = clean(id), clean(token)
+	// 저장할 수 없는 글 때문에 보고가 실패하면 같은 작업이 끝없이 다시 실행됨.
+	o.Result, o.Reason = clean(o.Result), clean(o.Reason)
+	if o.StructuredOutput != nil {
+		o.StructuredOutput = []byte(clean(string(o.StructuredOutput)))
+	}
 	var state State
 	err := s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
 		err := tx.QueryRowContext(ctx,
-			`SELECT caller, model, attempts FROM jobs WHERE id = ? AND status = 'running' AND lease_token = ?`, id, token).
+			`SELECT caller, model, attempts FROM jobs WHERE id = $1 AND status = 'running' AND lease_token = $2`, id, token).
 			Scan(&state.Caller, &state.Model, &state.Attempts)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrLeaseLost
@@ -547,15 +594,15 @@ func (s *Store) Finish(ctx context.Context, id, token string, o api.Outcome) (St
 			finished = sql.NullInt64{Int64: now.UnixNano(), Valid: true}
 		}
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE attempts SET ended_at = ?, kind = ?, reason = ?, input_tokens = ?, output_tokens = ?
-			WHERE job_id = ? AND ended_at IS NULL`,
-			now.UnixNano(), o.Kind, truncate(o.Reason, 500), max(o.InputTokens, 0), max(o.OutputTokens, 0), id); err != nil {
+			UPDATE attempts SET ended_at = $1, kind = $2, reason = $3, input_tokens = $4, output_tokens = $5
+			WHERE job_id = $6 AND ended_at IS NULL`,
+			now.UnixNano(), o.Kind, truncate(o.Reason, 500), tokens(o.InputTokens), tokens(o.OutputTokens), id); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `
-			UPDATE jobs SET status = ?, attempts = ?, finished_at = ?, result = ?, structured_output = ?, reason = ?,
+			UPDATE jobs SET status = $1, attempts = $2, finished_at = $3, result = $4, structured_output = $5, reason = $6,
 				lease_token = NULL, lease_until = NULL
-			WHERE id = ?`, state.Status, state.Attempts, finished, result, structured, reason, id)
+			WHERE id = $7`, state.Status, state.Attempts, finished, result, structured, reason, id)
 		return err
 	})
 	if err != nil {
@@ -563,6 +610,14 @@ func (s *Store) Finish(ctx context.Context, id, token string, o api.Outcome) (St
 	}
 	return state, nil
 }
+
+// clean 은 저장하고 비교할 수 있는 글. PostgreSQL 의 TEXT 는 NUL 과 UTF-8 이 아닌 값을 거절.
+func clean(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "\uFFFD")
+}
+
+// tokens 는 합계가 정수 범위를 넘지 않게 제한한 토큰 수.
+func tokens(n int) int { return min(max(n, 0), math.MaxInt32) }
 
 func truncate(s string, max int) string {
 	if len(s) <= max {

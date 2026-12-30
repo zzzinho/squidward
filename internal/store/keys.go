@@ -59,11 +59,11 @@ func (s *Store) IssueKey(ctx context.Context, caller api.Caller) (IssuedKey, err
 	err := s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
 		k.CreatedAt = now
 		if err := tx.QueryRowContext(ctx,
-			`SELECT EXISTS (SELECT 1 FROM keys WHERE caller = ?1) OR EXISTS (SELECT 1 FROM jobs WHERE caller = ?1)`, caller).
+			`SELECT EXISTS (SELECT 1 FROM keys WHERE caller = $1) OR EXISTS (SELECT 1 FROM jobs WHERE caller = $1)`, caller).
 			Scan(&k.Existing); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO keys (id, caller, hash, hint, created_at) VALUES (?, ?, ?, ?, ?)`,
+		_, err := tx.ExecContext(ctx, `INSERT INTO keys (id, caller, hash, hint, created_at) VALUES ($1, $2, $3, $4, $5)`,
 			k.ID, caller, hashKey(k.Secret), k.Hint, now.UnixNano())
 		return err
 	})
@@ -79,7 +79,7 @@ func (s *Store) Authenticate(ctx context.Context, secret string) (api.Caller, er
 	var id string
 	var caller api.Caller
 	var used sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT id, caller, last_used_at FROM keys WHERE hash = ? AND revoked_at IS NULL`, hashKey(secret)).
+	err := s.db.QueryRowContext(ctx, `SELECT id, caller, last_used_at FROM keys WHERE hash = $1 AND revoked_at IS NULL`, hashKey(secret)).
 		Scan(&id, &caller, &used)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrUnknownKey
@@ -88,7 +88,7 @@ func (s *Store) Authenticate(ctx context.Context, secret string) (api.Caller, er
 		return "", err
 	}
 	if now := s.opts.Now(); !used.Valid || now.Sub(fromNanos(used)) >= lastUsedInterval {
-		if _, err := s.db.ExecContext(ctx, `UPDATE keys SET last_used_at = ? WHERE id = ?`, now.UnixNano(), id); err != nil {
+		if _, err := s.db.ExecContext(ctx, `UPDATE keys SET last_used_at = $1 WHERE id = $2`, now.UnixNano(), id); err != nil {
 			return "", err
 		}
 	}
@@ -124,13 +124,13 @@ func (s *Store) Keys(ctx context.Context) ([]APIKey, error) {
 func (s *Store) RevokeKey(ctx context.Context, id string) (api.Caller, error) {
 	var caller api.Caller
 	err := s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
-		err := tx.QueryRowContext(ctx, `UPDATE keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL RETURNING caller`,
-			now.UnixNano(), id).Scan(&caller)
+		err := tx.QueryRowContext(ctx, `UPDATE keys SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL RETURNING caller`,
+			now.UnixNano(), clean(id)).Scan(&caller)
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		var one int
-		err = tx.QueryRowContext(ctx, `SELECT 1 FROM keys WHERE id = ?`, id).Scan(&one)
+		err = tx.QueryRowContext(ctx, `SELECT 1 FROM keys WHERE id = $1`, clean(id)).Scan(&one)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			return ErrKeyNotFound

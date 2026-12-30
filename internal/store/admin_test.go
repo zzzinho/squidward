@@ -252,6 +252,7 @@ func TestListSearch(t *testing.T) {
 		{"호출자 필터와 함께", Filter{Query: "표", Caller: blog}, 0},
 		{"상태 필터와 함께", Filter{Query: "Hello", Status: api.Failed}, 0},
 		{"일치 없음", Filter{Query: "없는 낱말"}, 0},
+		{"NUL 과 잘못된 UTF-8 이 든 검색어는 오류 없이 일치 없음", Filter{Query: "\x00\xff"}, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
