@@ -217,10 +217,12 @@ func (a *admin) logout(w http.ResponseWriter, r *http.Request) {
 }
 
 func setCookie(w http.ResponseWriter, r *http.Request, value string, maxAge int) {
+	// 프록시를 여러 번 거치면 X-Forwarded-Proto 가 안쪽 구간의 http 로 덮임. Origin 은 브라우저가 접속한 주소 그대로.
+	https := r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" || strings.HasPrefix(r.Header.Get("Origin"), "https://")
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: value, Path: "/", MaxAge: maxAge,
 		HttpOnly: true, SameSite: http.SameSiteStrictMode,
-		Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
+		Secure: https,
 	})
 }
 

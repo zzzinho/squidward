@@ -182,6 +182,8 @@ func TestLogin(t *testing.T) {
 	}{
 		{name: "관리자 토큰은 세션 발급", token: "admin", ok: true},
 		{name: "TLS 를 끝낸 프록시 뒤에서는 Secure 쿠키", token: "admin", header: []string{"X-Forwarded-Proto", "https"}, ok: true, secure: true},
+		{name: "프록시가 Host 와 X-Forwarded-Proto 를 바꿔도 브라우저가 https 면 Secure 쿠키", token: "admin",
+			header: []string{"X-Forwarded-Proto", "http", "Origin", "https://admin.example.com", "Sec-Fetch-Site", "same-origin"}, ok: true, secure: true},
 		{name: "발급한 API 키로는 로그인 거절", token: "{key}"},
 		{name: "워커 토큰은 거절", token: "worker"},
 		{name: "빈 토큰은 거절", token: ""},
