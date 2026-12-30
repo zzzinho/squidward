@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,22 +15,29 @@ import (
 // apiTimeout 은 작업 하나의 실행 상한. 워커의 --timeout 기본값과 같음.
 const apiTimeout = 10 * time.Minute
 
+// shutdownTimeout 은 종료가 시작된 뒤 반납과 기록에 쓰는 상한. DB 가 응답하지 않아도 종료가 끝남.
+const shutdownTimeout = 10 * time.Second
+
 // Run 은 API 처리의 상태를 기록하고 큐의 작업을 API 로 처리. ctx 가 끝나면 하던 작업을 시도 차감 없이 반납하고 반환.
 // API 가 없으면 미설정을 기록하고 바로 반환.
 func (s *Server) Run(ctx context.Context) {
-	s.publish(ctx)
+	// keep 은 종료 중에도 반납을 마칠 때까지의 DB 접근.
+	keep, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	defer context.AfterFunc(ctx, func() { time.AfterFunc(shutdownTimeout, cancel) })()
+	s.publish(keep)
 	if s.upstream == nil {
 		return
 	}
 	var wg sync.WaitGroup
 	// 상한을 stream 별로 두어 비동기 작업이 밀려도 스트리밍이 바로 시작.
 	for _, stream := range []bool{true, false} {
-		wg.Go(func() { s.consume(ctx, stream) })
+		wg.Go(func() { s.consume(ctx, keep, stream) })
 	}
 	wg.Wait()
 }
 
-func (s *Server) consume(ctx context.Context, stream bool) {
+func (s *Server) consume(ctx, keep context.Context, stream bool) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	// 배정이 끝났음을 알림. 종료 중의 반납은 이 뒤라야 진행 중인 claim 이 다시 가져가지 않음.
@@ -55,8 +63,8 @@ func (s *Server) consume(ctx context.Context, stream bool) {
 		s.upstream.gate.RLock()
 		probe, ok := s.upstream.admit()
 		if ok {
-			// 종료 중에 취소된 claim 이 임대만 남기지 않도록 취소되지 않는 ctx.
-			claim, state, err := s.store.ClaimAPI(context.WithoutCancel(ctx), stream)
+			// 종료 중에 취소된 claim 이 임대만 남기지 않도록 keep.
+			claim, state, err := s.store.ClaimAPI(keep, stream)
 			if claim != nil {
 				s.upstream.claimed(probe)
 				s.upstream.gate.RUnlock()
@@ -64,7 +72,7 @@ func (s *Server) consume(ctx context.Context, stream bool) {
 					"attempts", state.Attempts, "source", api.SourceAPI)
 				wg.Go(func() {
 					defer func() { <-slots }()
-					s.execute(ctx, claim, probe, stopped)
+					s.execute(ctx, keep, claim, probe, stopped)
 				})
 				continue
 			}
@@ -85,9 +93,7 @@ func (s *Server) consume(ctx context.Context, stream bool) {
 }
 
 // execute 는 임대한 작업 하나를 실행하고 워커의 보고와 같은 규칙으로 끝냄.
-func (s *Server) execute(ctx context.Context, claim *api.Claim, probe bool, stopped <-chan struct{}) {
-	// 종료 중에도 반납을 마칠 때까지 DB 접근 유지.
-	keep := context.WithoutCancel(ctx)
+func (s *Server) execute(ctx, keep context.Context, claim *api.Claim, probe bool, stopped <-chan struct{}) {
 	runCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	beating, stopBeating := context.WithCancel(keep)
@@ -96,23 +102,35 @@ func (s *Server) execute(ctx context.Context, claim *api.Claim, probe bool, stop
 		defer close(beaten)
 		s.beat(beating, claim, cancel)
 	}()
+	// 보고를 재시도하는 동안에도 임대 유지.
+	defer func() {
+		stopBeating()
+		<-beaten
+	}()
 
 	var chunk func(string)
 	if claim.Request.Stream {
-		offset := 0
-		chunk = func(text string) {
-			_, err := s.relay.add(keep, claim.ID, api.Chunk{LeaseToken: claim.LeaseToken, Offset: offset, Text: text})
-			if errors.Is(err, store.ErrLeaseLost) {
-				cancel(err)
+		var text strings.Builder
+		have := 0
+		// 실패한 조각은 다음 조각과 함께 전달. 마지막 조각이 실패하면 완료 결과가 채움.
+		chunk = func(delta string) {
+			text.WriteString(delta)
+			// 버퍼가 사라졌으면 가진 길이가 0 으로 돌아와 처음부터 다시 채움.
+			for have < text.Len() {
+				n, err := s.relay.add(keep, claim.ID, api.Chunk{LeaseToken: claim.LeaseToken, Offset: have, Text: text.String()[have:]})
+				if errors.Is(err, store.ErrLeaseLost) {
+					cancel(err)
+				}
+				if err != nil {
+					return
+				}
+				have = n
 			}
-			offset += len(text)
 		}
 	}
 	timed, stop := context.WithTimeout(runCtx, apiTimeout)
 	result := s.api.Run(timed, claim.Request, chunk)
 	stop()
-	stopBeating()
-	<-beaten
 
 	outcome := api.Outcome{Kind: api.TransientError, Reason: result.Reason}
 	switch result.Verdict {
@@ -149,7 +167,7 @@ func (s *Server) execute(ctx context.Context, claim *api.Claim, probe bool, stop
 	if ctx.Err() != nil {
 		<-stopped
 	}
-	state, err := s.store.Finish(keep, claim.ID, claim.LeaseToken, outcome)
+	state, err := s.report(keep, claim, outcome)
 	if err != nil {
 		s.log.Error("report failed", "job", claim.ID, "error", err)
 		return
@@ -158,6 +176,23 @@ func (s *Server) execute(ctx context.Context, claim *api.Claim, probe bool, stop
 	s.log.Info("job finished", "job", claim.ID, "caller", state.Caller, "model", state.Model, "outcome", outcome.Kind,
 		"status", state.Status, "attempts", state.Attempts, "source", api.SourceAPI,
 		"input_tokens", outcome.InputTokens, "output_tokens", outcome.OutputTokens)
+}
+
+// report 는 쓴 사용량을 버리지 않도록 일시적인 DB 오류를 워커의 보고와 같은 간격과 횟수로 재시도.
+func (s *Server) report(ctx context.Context, claim *api.Claim, outcome api.Outcome) (store.State, error) {
+	backoff := time.Second
+	for attempt := 1; ; attempt++ {
+		state, err := s.store.Finish(ctx, claim.ID, claim.LeaseToken, outcome)
+		if err == nil || errors.Is(err, store.ErrLeaseLost) || attempt == 4 {
+			return state, err
+		}
+		select {
+		case <-ctx.Done():
+			return state, err
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+	}
 }
 
 // beat 는 ctx 가 끝날 때까지 임대 연장. 임대를 잃으면 실행 중단.
@@ -181,7 +216,8 @@ func (s *Server) beat(ctx context.Context, claim *api.Claim, cancelRun context.C
 	}
 }
 
-// publish 는 바뀐 API 처리 상태를 관리자 화면이 읽는 DB 에 기록. 실패해도 작업 처리는 계속하고 다음 결과에서 다시 기록.
+// publish 는 API 처리 상태를 관리자 화면이 읽는 DB 에 기록. 실패해도 작업 처리는 계속.
+// 겹쳐 뜬 다른 프로세스가 덮은 값도 다음 결과에서 맞춰지도록, 바뀌지 않아도 기록.
 func (s *Server) publish(ctx context.Context) {
 	s.publishing.Lock()
 	defer s.publishing.Unlock()
@@ -189,12 +225,7 @@ func (s *Server) publish(ctx context.Context) {
 	if s.upstream != nil {
 		state = s.upstream.state()
 	}
-	if s.published != nil && *s.published == state {
-		return
-	}
-	if err := s.store.SaveAPIState(context.WithoutCancel(ctx), state); err != nil {
+	if err := s.store.SaveAPIState(ctx, state); err != nil {
 		s.log.Warn("save api state failed", "error", err)
-		return
 	}
-	s.published = &state
 }

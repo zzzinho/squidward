@@ -19,7 +19,7 @@ type APIState struct {
 }
 
 func (s *Store) SaveAPIState(ctx context.Context, state APIState) error {
-	return s.tx(ctx, func(tx *sql.Tx, _ time.Time) error {
+	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx, _ time.Time) error {
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO api_state (id, configured, fallback, next_check, auth_failed_at) VALUES (1, $1, $2, $3, $4)
 			ON CONFLICT (id) DO UPDATE SET configured = excluded.configured, fallback = excluded.fallback,
@@ -44,7 +44,7 @@ func apiState(ctx context.Context, tx *sql.Tx) (APIState, error) {
 
 // CreateSession 은 관리자 로그인 세션 하나를 저장하고 만료된 것을 정리. hash 는 세션 ID 의 원문이 아닌 값.
 func (s *Store) CreateSession(ctx context.Context, hash string, expires time.Time) error {
-	return s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
+	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at <= $1`, now.UnixNano()); err != nil {
 			return err
 		}
@@ -56,7 +56,9 @@ func (s *Store) CreateSession(ctx context.Context, hash string, expires time.Tim
 // SessionExpiry 는 없는 세션이면 빈 값. 관리자 화면의 모든 요청에서 돌아 sweep 없이 읽기만.
 func (s *Store) SessionExpiry(ctx context.Context, hash string) (time.Time, error) {
 	var expires sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT expires_at FROM sessions WHERE hash = $1`, hash).Scan(&expires)
+	err := s.access(ctx, func(ctx context.Context) error {
+		return s.db.QueryRowContext(ctx, `SELECT expires_at FROM sessions WHERE hash = $1`, hash).Scan(&expires)
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, nil
 	}
@@ -64,7 +66,7 @@ func (s *Store) SessionExpiry(ctx context.Context, hash string) (time.Time, erro
 }
 
 func (s *Store) DeleteSession(ctx context.Context, hash string) error {
-	return s.tx(ctx, func(tx *sql.Tx, _ time.Time) error {
+	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx, _ time.Time) error {
 		_, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE hash = $1`, hash)
 		return err
 	})

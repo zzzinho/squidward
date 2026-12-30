@@ -20,6 +20,9 @@ const maxConns = 2
 
 const connectTimeout = 10 * time.Second
 
+// accessTimeout 은 연결 대기부터 커밋까지의 기한. 상대가 알림 없이 사라진 연결은 읽기가 스스로 끝나지 않음.
+const accessTimeout = 30 * time.Second
+
 // postgresLock 은 SQLite 의 연결 하나와 같은 직렬화. 모든 트랜잭션의 첫 문장.
 // 잠금 키를 스키마 이름에서 만들어 다른 스키마의 설치끼리는 기다리지 않음.
 // 잠금을 쥔 채 사라진 프로세스가 나머지를 계속 막지 않도록, 멈춘 트랜잭션은 DB 가 끊음.
@@ -127,9 +130,11 @@ func openPostgres(url string) (*sql.DB, error) {
 	db := sql.OpenDB(redacted{stdlib.GetConnector(*cfg)})
 	db.SetMaxOpenConns(maxConns)
 	db.SetMaxIdleConns(maxConns)
-	if err := initPostgres(db); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), accessTimeout)
+	defer cancel()
+	if err := initPostgres(ctx, db); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("postgres database: %w", err)
+		return nil, fmt.Errorf("postgres database: %w", hideAddress(err))
 	}
 	return db, nil
 }
@@ -143,6 +148,15 @@ func (r redacted) Connect(ctx context.Context) (driver.Conn, error) {
 		return nil, connectError(err)
 	}
 	return conn, nil
+}
+
+// hideAddress 는 맺은 연결이 끊긴 오류에서 두 끝의 주소를 뺌. 나머지 오류는 그대로.
+func hideAddress(err error) error {
+	var network *net.OpError
+	if errors.As(err, &network) {
+		return connectError(err)
+	}
+	return err
 }
 
 func connectError(err error) error {
@@ -166,38 +180,38 @@ func connectError(err error) error {
 
 // initPostgres 는 빈 스키마에 표를 생성. 확인과 생성이 한 잠금 안이라 동시에 시작해도 한 번만 생성.
 // 이 프로그램의 표가 없는 스키마의 다른 표는 그대로 두며, 이름이 겹치면 아무것도 만들지 않고 실패.
-func initPostgres(db *sql.DB) error {
-	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+func initPostgres(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	var named bool
-	if err := tx.QueryRow(`SELECT current_schema() IS NOT NULL`).Scan(&named); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT current_schema() IS NOT NULL`).Scan(&named); err != nil {
 		return err
 	}
 	if !named {
 		return errors.New("search_path 에 사용할 스키마 없음")
 	}
-	if _, err := tx.Exec(postgresLock); err != nil {
+	if _, err := tx.ExecContext(ctx, postgresLock); err != nil {
 		return err
 	}
 	var created bool
-	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = current_schema() AND tablename = 'squidward_schema')`).
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = current_schema() AND tablename = 'squidward_schema')`).
 		Scan(&created); err != nil {
 		return err
 	}
 	if !created {
-		if _, err := tx.Exec(postgresSchema); err != nil {
+		if _, err := tx.ExecContext(ctx, postgresSchema); err != nil {
 			return fmt.Errorf("create schema: %w", err)
 		}
-		if _, err := tx.Exec(`INSERT INTO squidward_schema (version) VALUES ($1)`, schemaVersion); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO squidward_schema (version) VALUES ($1)`, schemaVersion); err != nil {
 			return err
 		}
 		return tx.Commit()
 	}
 	var version int
-	if err := tx.QueryRow(`SELECT version FROM squidward_schema`).Scan(&version); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT version FROM squidward_schema`).Scan(&version); err != nil {
 		return err
 	}
 	if version != schemaVersion {

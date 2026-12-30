@@ -81,7 +81,7 @@ type Overview struct {
 
 func (s *Store) Overview(ctx context.Context) (Overview, error) {
 	o := Overview{Counts: map[api.Status]int{}}
-	err := s.tx(ctx, func(tx *sql.Tx, _ time.Time) error {
+	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx, _ time.Time) error {
 		rows, err := tx.QueryContext(ctx, `SELECT status, count(*) FROM jobs GROUP BY status`)
 		if err != nil {
 			return err
@@ -159,7 +159,7 @@ var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
 // List 는 최신순 한 쪽. page 는 1부터. more 는 다음 쪽 존재 여부.
 func (s *Store) List(ctx context.Context, f Filter, page int) (jobs []JobSummary, more bool, err error) {
-	err = s.tx(ctx, func(tx *sql.Tx, _ time.Time) error {
+	err = s.tx(ctx, func(ctx context.Context, tx *sql.Tx, _ time.Time) error {
 		var conditions []string
 		var args []any
 		// bind 는 값을 args 에 더하고 그 자리표시자를 반환.
@@ -194,7 +194,7 @@ func (s *Store) List(ctx context.Context, f Filter, page int) (jobs []JobSummary
 // Callers 는 작업이 남아 있는 호출자. 키를 폐기한 호출자도 포함. 이름순.
 func (s *Store) Callers(ctx context.Context) ([]api.Caller, error) {
 	var callers []api.Caller
-	err := s.tx(ctx, func(tx *sql.Tx, _ time.Time) error {
+	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx, _ time.Time) error {
 		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT caller FROM jobs ORDER BY caller`)
 		if err != nil {
 			return err
@@ -248,7 +248,7 @@ func summaries(ctx context.Context, tx *sql.Tx, where, order string, args ...any
 func (s *Store) Detail(ctx context.Context, id string) (JobDetail, error) {
 	id = clean(id)
 	var d JobDetail
-	err := s.tx(ctx, func(tx *sql.Tx, _ time.Time) error {
+	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx, _ time.Time) error {
 		jobs, err := summaries(ctx, tx, `WHERE id = $1`, `rowid`, id, 1, 0)
 		if err != nil {
 			return err
@@ -313,7 +313,7 @@ func (s *Store) Retry(ctx context.Context, id string) (api.Caller, error) {
 // change 는 갱신된 행이 없는 이유를 ErrNotFound 와 ErrStateChanged 로 구분.
 func (s *Store) change(ctx context.Context, id string, update func(now time.Time) (string, []any)) (api.Caller, error) {
 	var caller api.Caller
-	err := s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
+	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		query, args := update(now)
 		err := tx.QueryRowContext(ctx, query+` RETURNING caller`, args...).Scan(&caller)
 		if !errors.Is(err, sql.ErrNoRows) {

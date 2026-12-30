@@ -25,7 +25,7 @@ type Worker struct {
 
 // ReportWorker 는 워커 상태를 저장. 같은 이름의 멈췄거나 끊긴 워커는 재시작 전의 흔적이라 삭제.
 func (s *Store) ReportWorker(ctx context.Context, w api.WorkerStatus) error {
-	return s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
+	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		name := truncate(clean(w.Name), 200)
 		id := clean(w.ID)
 		if _, err := tx.ExecContext(ctx,
@@ -47,7 +47,7 @@ func (s *Store) ReportWorker(ctx context.Context, w api.WorkerStatus) error {
 
 // Touch 는 워커의 마지막 접속 시각 갱신. 보고한 적 없는 ID 는 무시.
 func (s *Store) Touch(ctx context.Context, id string) error {
-	return s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
+	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		_, err := tx.ExecContext(ctx, `UPDATE workers SET last_seen = $1 WHERE id = $2`, now.UnixNano(), clean(id))
 		return err
 	})

@@ -52,12 +52,15 @@ type dialect struct {
 	expiry string
 	// like 는 영문 대소문자를 무시하는 부분 일치 연산자.
 	like string
+	// timeout 은 DB 접근 하나의 기한. 0 이면 없음.
+	timeout time.Duration
 }
 
 var (
 	sqliteDialect = dialect{expiry: "INDEXED BY jobs_expiry", like: "LIKE"}
 	// 다른 격리 수준이면 잠금을 기다리기 전의 상태를 읽어 직렬화가 깨짐.
-	postgresDialect = dialect{lock: postgresLock, txOptions: &sql.TxOptions{Isolation: sql.LevelReadCommitted}, like: "ILIKE"}
+	postgresDialect = dialect{lock: postgresLock, txOptions: &sql.TxOptions{Isolation: sql.LevelReadCommitted}, like: "ILIKE",
+		timeout: accessTimeout}
 )
 
 // State 는 로그에 남겨도 되는 작업 정보. Status 는 Finish 에서만 설정.
@@ -351,8 +354,22 @@ func initSchema(db *sql.DB, now time.Time) error {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// access 는 모든 DB 접근의 경계. fn 은 기한이 있는 자신의 ctx 만 사용.
+func (s *Store) access(ctx context.Context, fn func(ctx context.Context) error) error {
+	if s.dialect.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.dialect.timeout)
+		defer cancel()
+	}
+	return hideAddress(fn(ctx))
+}
+
 // tx 는 지난 임대와 만료를 먼저 반영한 트랜잭션 안에서 fn 실행.
-func (s *Store) tx(ctx context.Context, fn func(tx *sql.Tx, now time.Time) error) error {
+func (s *Store) tx(ctx context.Context, fn func(ctx context.Context, tx *sql.Tx, now time.Time) error) error {
+	return s.access(ctx, func(ctx context.Context) error { return s.runTx(ctx, fn) })
+}
+
+func (s *Store) runTx(ctx context.Context, fn func(ctx context.Context, tx *sql.Tx, now time.Time) error) error {
 	tx, err := s.db.BeginTx(ctx, s.dialect.txOptions)
 	if err != nil {
 		return err
@@ -369,7 +386,7 @@ func (s *Store) tx(ctx context.Context, fn func(tx *sql.Tx, now time.Time) error
 		return fmt.Errorf("sweep: %w", err)
 	}
 	// 거절 시에는 sweep 도 되돌림. 다음 호출이 같은 결과로 다시 반영.
-	if err := fn(tx, now); err != nil {
+	if err := fn(ctx, tx, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -410,7 +427,7 @@ func (s *Store) Create(ctx context.Context, caller api.Caller, req api.JobReques
 		return "", err
 	}
 	var id string
-	err = s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
+	err = s.tx(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		if key != "" {
 			var oldHash string
 			err := tx.QueryRowContext(ctx, `SELECT id, request_hash FROM jobs WHERE caller = $1 AND idempotency_key = $2`, caller, key).Scan(&id, &oldHash)
@@ -441,7 +458,7 @@ func (s *Store) Create(ctx context.Context, caller api.Caller, req api.JobReques
 func (s *Store) Get(ctx context.Context, caller api.Caller, id string) (api.Job, error) {
 	id = clean(id)
 	var job api.Job
-	err := s.tx(ctx, func(tx *sql.Tx, _ time.Time) error {
+	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx, _ time.Time) error {
 		var result sql.NullString
 		var structured []byte
 		// 작업을 끝낸 시도만 끝난 시각이 작업과 같음. 반납한 작업과 시도 없이 끝난 작업은 해당 없음.
@@ -505,7 +522,7 @@ func (s *Store) claim(ctx context.Context, stream bool, workerID string, source 
 	workerID = clean(workerID)
 	var claim *api.Claim
 	var state State
-	err := s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
+	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		c := api.Claim{LeaseToken: rand.Text()}
 		var row int64
 		err := tx.QueryRowContext(ctx, nextJobRows[stream]).Scan(&row)
@@ -549,9 +566,11 @@ func (s *Store) claim(ctx context.Context, stream bool, workerID string, source 
 // Lease 는 token 이 현재 임대일 때의 만료 시각. 조각마다 불리므로 sweep 없이 읽기만.
 func (s *Store) Lease(ctx context.Context, id, token string) (time.Time, error) {
 	var until int64
-	err := s.db.QueryRowContext(ctx,
-		`SELECT lease_until FROM jobs WHERE id = $1 AND status = 'running' AND lease_token = $2 AND lease_until > $3`,
-		clean(id), clean(token), s.opts.Now().UnixNano()).Scan(&until)
+	err := s.access(ctx, func(ctx context.Context) error {
+		return s.db.QueryRowContext(ctx,
+			`SELECT lease_until FROM jobs WHERE id = $1 AND status = 'running' AND lease_token = $2 AND lease_until > $3`,
+			clean(id), clean(token), s.opts.Now().UnixNano()).Scan(&until)
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, ErrLeaseLost
 	}
@@ -563,7 +582,7 @@ func (s *Store) Lease(ctx context.Context, id, token string) (time.Time, error) 
 
 func (s *Store) Heartbeat(ctx context.Context, id, token string) error {
 	id, token = clean(id), clean(token)
-	return s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
+	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		res, err := tx.ExecContext(ctx,
 			`UPDATE jobs SET lease_until = $1 WHERE id = $2 AND status = 'running' AND lease_token = $3`,
 			now.Add(s.opts.Lease).UnixNano(), id, token)
@@ -589,7 +608,7 @@ func (s *Store) Finish(ctx context.Context, id, token string, o api.Outcome) (St
 		o.StructuredOutput = []byte(clean(string(o.StructuredOutput)))
 	}
 	var state State
-	err := s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
+	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		err := tx.QueryRowContext(ctx,
 			`SELECT caller, model, attempts FROM jobs WHERE id = $1 AND status = 'running' AND lease_token = $2`, id, token).
 			Scan(&state.Caller, &state.Model, &state.Attempts)
