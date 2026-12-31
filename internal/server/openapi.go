@@ -11,6 +11,7 @@ import (
 var openapiSpec []byte
 
 func serveOpenAPI(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
+	// charset 이 없으면 Safari 가 한글을 다른 인코딩으로 읽음.
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Write(openapiSpec)
 }
