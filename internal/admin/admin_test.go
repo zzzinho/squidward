@@ -374,6 +374,7 @@ func TestHeadline(t *testing.T) {
 		{"워커가 없음", nil, []string{"접속한 워커 없음"}},
 		{"대기 중인 워커", []func(*harness){report(api.Idle, "")}, []string{"처리 가능"}},
 		{"실행 중인 워커", []func(*harness){report(api.Busy, "")}, []string{"작업 처리 중"}},
+		{"실행 환경을 기다리는 워커는 이유를 표시", []func(*harness){report(api.Blocked, "Docker 에 접속할 수 없음")}, []string{"처리 중단: Docker 에 접속할 수 없음", "실행 환경 대기"}},
 		{"한도로 쉬는 워커", []func(*harness){report(api.Resting, "429")}, []string{"한도 초과", "5분 후 재개"}},
 		{"멈춘 워커는 이유와 밀린 작업", []func(*harness){
 			func(h *harness) { h.job(api.Queued, request, "", "") }, report(api.Stopped, "로그인 필요"), later(30 * time.Minute),

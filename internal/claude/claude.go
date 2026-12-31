@@ -1,4 +1,4 @@
-// Package claude 는 `claude -p` 를 쓰는 llm.Runner.
+// Package claude 는 컨테이너의 `claude -p` 를 쓰는 llm.Runner.
 package claude
 
 import (
@@ -6,12 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"strconv"
 	"strings"
-	"syscall"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zzzinho/squidward/internal/api"
@@ -24,44 +26,52 @@ const (
 	maxOutput           = 8 << 20
 	// --tools "" 만으로는 프롬프트의 @경로가 파일 내용으로 펼쳐짐. 차단용 규칙.
 	denyReads = `{"permissions":{"deny":["Read(//**)","Read(~/**)","Read(**)"]}}`
+	noRelay   = "Claude API 중계 없음"
 )
 
-var envAllowlist = []string{"HOME", "PATH", "USER"}
-
+// Runner 는 작업마다 새 컨테이너에서 claude 를 실행. 호스트에서 직접 실행하는 경로 없음.
 type Runner struct {
-	// Path 는 claude 실행 파일의 절대 경로.
-	Path string
+	// Docker 는 docker 실행 파일 경로.
+	Docker string
+	// EnvFile 은 Claude 토큰이 든 claude.env. 경로만 docker 에 전달.
+	EnvFile string
+	// Install 은 이 워커 설치의 식별값.
+	Install string
+	// Sweep 은 첫 Prepare 에서 같은 Install 의 남은 컨테이너를 지움.
+	Sweep bool
+	// Progress 는 이미지 빌드와 docker 실패의 출력. nil 이면 버림.
+	Progress io.Writer
+
+	// mu 는 두 통로의 Prepare 를 직렬화.
+	mu    sync.Mutex
+	swept bool
+	// generation 은 중계를 만든 횟수. 실행 중에 바뀌면 그 실행의 연결은 끊긴 것.
+	generation atomic.Int64
+	// grace 가 0 이면 stopGrace.
+	grace time.Duration
 }
 
-func (r Runner) Run(ctx context.Context, req api.JobRequest, chunk func(string)) llm.Result {
-	dir, err := os.MkdirTemp("", "squidward-*")
-	if err != nil {
-		return llm.Result{Verdict: llm.Unavailable, Reason: "임시 디렉터리 생성 실패: " + err.Error()}
+func (r *Runner) Run(ctx context.Context, req api.JobRequest, chunk func(string)) llm.Result {
+	if _, err := os.Stat(r.EnvFile); err != nil {
+		return llm.Result{Verdict: llm.LoggedOut, Reason: "Claude 토큰 필요: 토큰 파일을 읽을 수 없음"}
 	}
-	defer os.RemoveAll(dir)
-
-	// system 은 인자 대신 파일로 전달. 작업 디렉터리는 비워 둠.
-	cwd, systemFile := filepath.Join(dir, "cwd"), filepath.Join(dir, "system.txt")
 	system := req.System
 	if system == "" {
 		system = defaultSystemPrompt
 	}
-	if err := errors.Join(os.Mkdir(cwd, 0o700), os.WriteFile(systemFile, []byte(system), 0o600)); err != nil {
-		return llm.Result{Verdict: llm.Unavailable, Reason: "작업 디렉터리 준비 실패: " + err.Error()}
-	}
-
-	args := []string{
-		"-p", "--safe-mode", "--restricted", "--tools", "", "--strict-mcp-config",
+	command := []string{
+		"sh", "-c", splitSystem, "sh", strconv.Itoa(len(system)), systemFile,
+		"claude", "-p", "--safe-mode", "--restricted", "--tools", "", "--strict-mcp-config",
 		"--no-session-persistence", "--output-format", "stream-json", "--verbose",
 		"--settings=" + denyReads,
 		"--model=" + req.Model,
 		"--system-prompt-file=" + systemFile,
 	}
 	if req.Stream {
-		args = append(args, "--include-partial-messages")
+		command = append(command, "--include-partial-messages")
 	}
 	if len(req.JSONSchema) > 0 {
-		args = append(args, "--json-schema="+string(req.JSONSchema))
+		command = append(command, "--json-schema="+string(req.JSONSchema))
 	}
 	prompt := req.Prompt
 	// "/" 로 시작하는 입력은 모델에 닿지 않고 CLI 명령으로 처리됨.
@@ -70,35 +80,75 @@ func (r Runner) Run(ctx context.Context, req api.JobRequest, chunk func(string))
 	}
 
 	out := &events{chunk: chunk}
-	stderr, err := r.exec(ctx, cwd, strings.NewReader(prompt), out, args...)
+	generation := r.generation.Load()
+	runCtx, relayLost := r.watchRelay(ctx, generation)
+	stderr, err := r.container(runCtx, io.MultiReader(strings.NewReader(system), strings.NewReader(prompt)), out, command...)
+	lost := relayLost()
 	if err != nil && ctx.Err() != nil {
 		return llm.Result{Verdict: llm.Transient, Reason: "실행 시간 상한 초과 또는 중단"}
 	}
+	if err != nil && lost {
+		return llm.Result{Verdict: llm.NotReady, Reason: noRelay}
+	}
 	var notStarted *startError
 	if errors.As(err, &notStarted) {
-		return llm.Result{Verdict: llm.Unavailable, Reason: "claude 실행 실패: " + err.Error()}
+		r.logf("docker 실행 실패: %v", err)
+		return llm.Result{Verdict: llm.Unavailable, Reason: "docker 실행 실패"}
 	}
 
-	result, needsAuthCheck := classify(out.finish(), stderr, len(req.JSONSchema) > 0)
+	m := out.finish()
+	if m == nil && err != nil {
+		if result, ok := r.diagnose(ctx, err, stderr, generation); ok {
+			return result
+		}
+	}
+	result, needsAuthCheck := classify(m, stderr, len(req.JSONSchema) > 0)
+	// 중계가 끊긴 실패는 작업 문제가 아니라 시도를 차감하지 않음.
+	if result.Verdict == llm.Transient && ctx.Err() == nil && !r.relayKept(ctx, generation) {
+		return llm.Result{Verdict: llm.NotReady, Reason: noRelay}
+	}
 	if needsAuthCheck {
 		// 확인 자체의 실패는 로그아웃으로 보지 않음.
-		if in, err := r.loggedIn(ctx, cwd); err == nil && !in {
+		if in, err := r.loggedIn(ctx); err == nil && !in {
+			// docker 의 접속 실패도 exit 1 이라 한 번 더 확인.
+			if _, err := r.Daemon(ctx); err != nil {
+				return llm.Result{Verdict: llm.NotReady, Reason: ErrNoDaemon.Error()}
+			}
 			result.Verdict = llm.LoggedOut
-			result.Reason = "로그인 필요: claude auth status 가 로그아웃 상태"
+			result.Reason = "Claude 토큰 필요: claude auth status 가 로그아웃 상태"
 		}
 	}
 	return result
 }
 
-// LoggedIn 은 `claude auth status` 의 exit code 0 을 로그인, 1 을 로그아웃으로 판정. 그 밖은 오류.
-func (r Runner) LoggedIn(ctx context.Context) (bool, error) {
-	return r.loggedIn(ctx, os.TempDir())
+// diagnose 는 claude 의 결과 없이 끝난 실패가 실행 환경의 것인지 판정.
+func (r *Runner) diagnose(ctx context.Context, runErr error, stderr []byte, generation int64) (llm.Result, bool) {
+	has, err := r.HasImage(ctx)
+	switch {
+	case ctx.Err() != nil:
+		return llm.Result{}, false
+	case err != nil:
+		return llm.Result{Verdict: llm.NotReady, Reason: ErrNoDaemon.Error()}, true
+	case !has:
+		return llm.Result{Verdict: llm.NotReady, Reason: "Claude 실행 이미지 없음"}, true
+	// 네트워크가 없어도 docker run 은 exit 125. 다음 Prepare 가 다시 만드므로 워커를 멈추지 않음.
+	case !r.relayKept(ctx, generation):
+		return llm.Result{Verdict: llm.NotReady, Reason: noRelay}, true
+	}
+	// 125 는 docker run 자체의 실패, 126 과 127 은 컨테이너에서 명령을 실행하지 못함.
+	var exit *exec.ExitError
+	if errors.As(runErr, &exit) && exit.ExitCode() >= 125 && exit.ExitCode() <= 127 {
+		r.logf("docker run 실패 (exit %d): %s", exit.ExitCode(), redact(r.EnvFile, strings.TrimSpace(string(stderr))))
+		return llm.Result{Verdict: llm.Unavailable, Reason: fmt.Sprintf("docker run 실패 (exit %d). 워커 로그 확인", exit.ExitCode())}, true
+	}
+	return llm.Result{}, false
 }
 
-func (r Runner) loggedIn(ctx context.Context, cwd string) (bool, error) {
+// loggedIn 은 컨테이너의 `claude auth status` exit 0 을 로그인, 1 을 로그아웃으로 판정. 그 밖은 오류.
+func (r *Runner) loggedIn(ctx context.Context) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	_, err := r.exec(ctx, cwd, nil, io.Discard, "auth", "status")
+	_, err := r.container(ctx, nil, io.Discard, "claude", "auth", "status")
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
 		return false, nil
@@ -106,59 +156,13 @@ func (r Runner) loggedIn(ctx context.Context, cwd string) (bool, error) {
 	return err == nil, err
 }
 
-// Describe 는 claude 의 버전과 로그인 만료 시각.
-// auth status 출력의 계정 정보는 만료 시각 외에 읽지도 남기지도 않음.
-func (r Runner) Describe(ctx context.Context) llm.Info {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	var info llm.Info
-	cwd := os.TempDir()
-	if out, err := r.output(ctx, cwd, "--version"); err == nil {
-		info.Version, _, _ = strings.Cut(strings.TrimSpace(string(out)), "\n")
-	}
-	if out, err := r.output(ctx, cwd, "auth", "status"); err == nil {
-		var status struct {
-			LoginExpiresAt string `json:"loginExpiresAt"`
-		}
-		if json.Unmarshal(out, &status) == nil {
-			if t, err := time.Parse(time.RFC3339, status.LoginExpiresAt); err == nil {
-				info.LoginExpiresAt = t
-			}
-		}
-	}
-	return info
+// Describe 는 컨테이너를 띄우지 않음. 만료 시각은 토큰 저장 시각에서 계산한 예상.
+func (r *Runner) Describe(context.Context) llm.Info {
+	token, _ := ReadToken(r.EnvFile)
+	return llm.Info{Version: Version, LoginExpiresAt: token.Expires}
 }
 
 type startError struct{ error }
-
-func (r Runner) output(ctx context.Context, cwd string, args ...string) ([]byte, error) {
-	out := &capped{max: maxOutput}
-	_, err := r.exec(ctx, cwd, nil, out, args...)
-	return out.buf.Bytes(), err
-}
-
-func (r Runner) exec(ctx context.Context, cwd string, stdin io.Reader, stdout io.Writer, args ...string) (stderr []byte, err error) {
-	cmd := exec.CommandContext(ctx, r.Path, args...)
-	cmd.Dir = cwd
-	cmd.Stdin = stdin
-	cmd.Env = []string{"CLAUDE_CODE_MAX_RETRIES=" + maxRetries}
-	for _, name := range envAllowlist {
-		if v, ok := os.LookupEnv(name); ok {
-			cmd.Env = append(cmd.Env, name+"="+v)
-		}
-	}
-	errOut := &capped{max: 64 << 10}
-	cmd.Stdout, cmd.Stderr = stdout, errOut
-	// claude 가 띄운 프로세스까지 함께 끝내기 위한 프로세스 그룹.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = 5 * time.Second
-	if err := cmd.Start(); err != nil {
-		return nil, &startError{err}
-	}
-	err = cmd.Wait()
-	return errOut.buf.Bytes(), err
-}
 
 // capped 는 상한을 넘는 출력을 버림.
 type capped struct {
@@ -278,7 +282,7 @@ func classify(m *message, stderr []byte, wantSchema bool) (result llm.Result, ne
 	case 400, 404, 413:
 		result.Verdict = llm.TaskFailed
 	case 401:
-		result.Verdict, result.Reason = llm.LoggedOut, "로그인 필요: API 가 401 응답"
+		result.Verdict, result.Reason = llm.LoggedOut, "Claude 토큰 확인 필요: API 가 401 응답"
 	case 429:
 		result.Verdict = llm.RateLimited
 	default:

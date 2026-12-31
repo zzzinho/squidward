@@ -19,7 +19,7 @@ type State struct {
 	// Service 는 서비스 관리자 아래에서 실행했다는 표시. 로그가 파일에 남음.
 	Service        bool   `json:"service"`
 	Server         string `json:"server"`
-	Claude         string `json:"claude"`
+	Docker         string `json:"docker"`
 	Executable     string `json:"executable"`
 	ConfigRevision string `json:"config_revision"`
 }
@@ -72,6 +72,22 @@ func acquireLock(p Paths) (release func(), err error) {
 		return nil, nil
 	}
 	return nil, err
+}
+
+// lock 을 쥐지 못한 추가 워커들은 컨테이너와 네트워크를 함께 써, 마지막 하나만 정리. extra.lock 을 공유로 보유.
+
+// joinExtras 의 leave 는 남은 추가 워커가 없으면 last 가 참. close 전까지 새 추가 워커는 대기.
+func joinExtras(p Paths) (leave func() (last bool), close func(), err error) {
+	f, err := os.OpenFile(p.ExtraLock(), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	leave = func() bool { return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil }
+	return leave, func() { f.Close() }, nil
 }
 
 // locked 는 살아 있는 워커의 존재 여부. 파일을 만들지 않음.

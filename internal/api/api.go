@@ -106,6 +106,8 @@ const (
 	Idle    WorkerState = "idle"
 	Busy    WorkerState = "running"
 	Resting WorkerState = "resting"
+	// Blocked 는 실행 환경이 돌아올 때까지 새 작업을 가져오지 않는 상태.
+	Blocked WorkerState = "blocked"
 	Stopped WorkerState = "stopped"
 )
 

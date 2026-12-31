@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/zzzinho/squidward/internal/api"
+	"github.com/zzzinho/squidward/internal/claude"
 	"github.com/zzzinho/squidward/internal/service"
 	"github.com/zzzinho/squidward/internal/worker"
 )
@@ -16,7 +17,7 @@ func TestEvaluate(t *testing.T) {
 	now := time.Date(2026, 1, 10, 12, 0, 0, 0, time.UTC)
 	healthy := func() facts {
 		return facts{now: now, config: Config{Server: "s", Token: "t", Revision: "r"}, service: &service.Info{Loaded: true, PID: 1},
-			alive: true, pinged: true, claudeFound: true, loggedIn: true, loginExpires: now.Add(30 * 24 * time.Hour),
+			alive: true, pinged: true, dockerFound: true, image: true, token: claude.Token{OAuth: true, Expires: now.Add(30 * 24 * time.Hour)},
 			state: &State{Service: true, ConfigRevision: "r", Snapshot: worker.Snapshot{State: api.Idle, Connected: true}}}
 	}
 	stopped := func(cause worker.Cause, reason string) func(*facts) {
@@ -34,14 +35,23 @@ func TestEvaluate(t *testing.T) {
 		fixes    []string
 	}{
 		{name: "모두 정상", change: func(*facts) {}, ok: true, headline: "일할 수 있음: 작업 대기 중"},
-		{name: "로그인 만료 임박은 일할 수 있되 주의", change: func(f *facts) { f.loginExpires = now.Add(48 * time.Hour) },
-			ok: true, headline: "일할 수 있음", warning: "만료 임박", fixes: []string{"claude auth login"}},
-		{name: "로그인이 만료되면 일할 수 없음", change: func(f *facts) { f.loginExpires = now.Add(-time.Hour) },
-			headline: "claude 로그인 만료", fixes: []string{"claude auth login"}},
-		{name: "로그아웃으로 멈춘 워커는 로그인 뒤 start", change: func(f *facts) {
-			stopped(worker.CauseLogin, "로그인 필요")(f)
-			f.loggedIn = false
-		}, headline: "워커 멈춤: 로그인 필요", warning: "로그아웃", fixes: []string{"claude auth login", "squidward worker start"}},
+		{name: "토큰 만료 임박은 일할 수 있되 주의", change: func(f *facts) { f.token.Expires = now.Add(48 * time.Hour) },
+			ok: true, headline: "일할 수 있음", warning: "만료 임박(예상)", fixes: []string{"claude setup-token", "squidward worker setup"}},
+		{name: "예상 만료일이 지난 것만으로는 일할 수 없음이 아님", change: func(f *facts) { f.token.Expires = now.Add(-time.Hour) },
+			ok: true, headline: "일할 수 있음", warning: "예상 만료일 지남", fixes: []string{"claude setup-token", "squidward worker setup"}},
+		{name: "Claude 토큰이 없으면 일할 수 없음", change: func(f *facts) { f.token = claude.Token{} },
+			headline: "Claude 토큰 없음", fixes: []string{"claude setup-token", "squidward worker setup"}},
+		{name: "Docker 가 꺼져 있으면 일할 수 없음", change: func(f *facts) {
+			f.dockerErr, f.image = claude.ErrNoDaemon, false
+			f.state.State, f.state.Cause, f.state.Reason = api.Blocked, worker.CauseNotReady, claude.ErrNoDaemon.Error()
+		}, headline: "일할 수 없음: Docker 에 접속할 수 없음", fixes: []string{"Docker 실행", "squidward worker logs"}},
+		{name: "Docker 가 돌아왔는데 워커가 아직 대기 중", change: func(f *facts) {
+			f.state.State, f.state.Cause, f.state.Reason = api.Blocked, worker.CauseNotReady, "Claude 실행 이미지 빌드 실패"
+		}, headline: "이미지 빌드 실패", fixes: []string{"squidward worker logs"}},
+		{name: "살아 있는 워커의 이미지가 없으면 주의", change: func(f *facts) { f.image = false },
+			ok: true, headline: "일할 수 있음", warning: "이미지 없음"},
+		{name: "로그인 문제로 멈춘 워커는 토큰 저장 뒤 start", change: stopped(worker.CauseLogin, "Claude 토큰 필요"),
+			headline: "워커 멈춤: Claude 토큰 필요", fixes: []string{"claude setup-token", "squidward worker setup", "squidward worker start"}},
 		{name: "토큰 거절로 멈춘 워커는 setup 뒤 start", change: func(f *facts) {
 			stopped(worker.CauseToken, "서버가 워커 토큰을 거절")(f)
 			f.ping = errTokenRejected

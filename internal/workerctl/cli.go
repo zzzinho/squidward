@@ -15,14 +15,13 @@ import (
 	"golang.org/x/term"
 
 	"github.com/zzzinho/squidward/internal/claude"
-	"github.com/zzzinho/squidward/internal/llm"
 	"github.com/zzzinho/squidward/internal/service"
 )
 
 const usage = `usage: squidward worker <command>
 
-  setup [--server URL] [--name NAME]   서버 주소와 워커 토큰 저장
-  start [--claude PATH]                백그라운드 실행. 로그인 때 자동 시작 (macOS)
+  setup [--server URL] [--name NAME]   서버 주소, 워커 토큰, Claude 토큰 저장
+  start [--docker PATH]                백그라운드 실행. 로그인 때 자동 시작 (macOS)
   stop                                 정지와 자동 시작 해제 (macOS)
   status                               동작 상태 확인
   logs [-f]                            로그 표시
@@ -34,18 +33,23 @@ var errReported = errors.New("reported")
 // Reported 는 더 출력할 것이 없는 오류인지 확인.
 func Reported(err error) bool { return errors.Is(err, errReported) }
 
-// Claude 는 사전 점검과 상태 표시에 쓰는 claude 확인.
-type Claude interface {
-	LoggedIn(context.Context) (bool, error)
-	Describe(context.Context) llm.Info
+// Sandbox 는 사전 점검, 상태 표시, 정지 뒤 정리에 쓰는 실행 환경. 컨테이너를 띄우지 않음.
+type Sandbox interface {
+	Daemon(context.Context) (version string, err error)
+	HasImage(context.Context) (bool, error)
+	Build(context.Context) error
+	// Relay 와 Cleanup 의 대상은 Sandbox 를 만들 때의 install.
+	Relay(context.Context) bool
+	Cleanup(context.Context) error
 }
 
 // CLI 는 하위 명령이 쓰는 바깥 세계.
 type CLI struct {
 	Paths Paths
 	// Service 가 nil 이면 백그라운드 실행을 지원하지 않는 운영체제.
-	Service  service.Manager
-	Claude   func(path string) Claude
+	Service service.Manager
+	// Sandbox 의 progress 는 이미지 빌드와 정리의 출력.
+	Sandbox  func(docker, install string, progress io.Writer) Sandbox
 	LookPath func(string) (string, error)
 	Ping     func(ctx context.Context, server, token string) error
 	Getenv   func(string) string
@@ -64,8 +68,10 @@ func New() (*CLI, error) {
 		return nil, err
 	}
 	c := &CLI{
-		Paths:      paths,
-		Claude:     func(path string) Claude { return claude.Runner{Path: path} },
+		Paths: paths,
+		Sandbox: func(docker, install string, progress io.Writer) Sandbox {
+			return &claude.Runner{Docker: docker, Install: install, Progress: progress}
+		},
 		LookPath:   lookPath,
 		Ping:       Ping,
 		Getenv:     os.Getenv,
@@ -124,7 +130,7 @@ func (c *CLI) Command(ctx context.Context, args []string) error {
 		}
 		return c.setup(ctx, *server, *worker)
 	case "start":
-		bin := fs.String("claude", "claude", "claude executable")
+		bin := fs.String("docker", "docker", "docker executable")
 		if err := parse(); err != nil {
 			return err
 		}

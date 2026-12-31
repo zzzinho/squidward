@@ -41,9 +41,15 @@ flowchart LR
 
     subgraph llm_host["LLM 머신: 포트를 열지 않음"]
         worker["워커"]
-        claude["claude -p"]
-        worker --> claude
+        subgraph box["컨테이너: 작업마다 새로 생성"]
+            claude["claude -p"]
+        end
+        relay["중계 컨테이너<br/>Claude API 만 통과"]
+        worker -- "요청 내용만 전달" --> claude
+        claude -- "외부와 끊긴 네트워크" --> relay
     end
+    anthropic["Claude API"]
+    relay --> anthropic
 
     caller -- "작업 등록, 스트림 수신, 결과 조회" --> api
     worker -- "작업 가져오기, 답 조각과 결과 전송" --> api
@@ -55,7 +61,9 @@ flowchart LR
 | 구성 요소 | 역할 |
 |---|---|
 | 서버 | 작업 저장, 워커에 작업 배정, 스트림 중계, 결과 반환. 큐는 SQLite 테이블 |
-| 워커 | LLM 머신에서 실행. 서버에서 가져온 작업을 `claude -p`로 처리. 스트리밍과 비동기 작업을 하나씩 동시에 실행. 도구, 개인 설정, `@경로` 파일 읽기는 비활성화 |
+| 워커 | LLM 머신에서 실행. 서버에서 가져온 작업을 처리. 스트리밍과 비동기 작업을 하나씩 동시에 실행 |
+| 컨테이너 | `claude -p`를 실행하는 곳. 작업마다 새로 만들고 끝나면 삭제. LLM 머신의 폴더, 환경 변수, 계정 정보는 전달하지 않고 도구도 비활성화 |
+| 중계 | 작업 컨테이너가 밖으로 나가는 유일한 길. Claude API만 통과. 워커가 켜 있는 동안 하나 |
 | 관리자 웹 UI | 워커 상태, 대기 중인 작업, 실패 이유 표시. 작업 취소와 다시 실행 |
 
 서버, 워커, 웹 UI 모두 바이너리 하나에 포함.
@@ -65,7 +73,8 @@ flowchart LR
 필요한 것:
 
 - Go 1.27
-- LLM 머신에 로그인한 Claude Code. 확인한 버전은 macOS의 2.1.358
+- LLM 머신에 Docker Engine 28.0 이상. 확인한 환경은 macOS의 Docker Desktop
+- Claude 구독과 `claude setup-token`으로 발급한 토큰. 발급에는 Claude Code 필요
 
 ```sh
 go build ./cmd/squidward
@@ -85,7 +94,18 @@ export SQUIDWARD_ADMIN_TOKEN=$(openssl rand -hex 32)
 
 ### 2. 워커
 
-LLM 머신에서 실행. `setup`은 서버 주소, 워커 토큰(서버의 `SQUIDWARD_WORKER_TOKEN` 값), 워커 이름을 묻고, 접속을 확인한 뒤 저장.
+LLM 머신에서 실행. 먼저 Claude 토큰 발급. 브라우저에서 승인하면 터미널에 1년짜리 토큰이 표시됨.
+
+```sh
+claude setup-token
+```
+
+이 토큰은 API 키가 아니라 Claude 구독의 인증 수단. 작업은 [구독 한도에서 차감](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)되며 API 요금은 없음. 추가 요금이 생기는 경우는 둘.
+
+- 계정에서 [사용량 크레딧](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans)을 켜 둔 상태로 구독 한도를 넘긴 경우
+- 토큰 파일에 `ANTHROPIC_API_KEY`를 직접 적은 경우. LLM 머신의 환경 변수에 있는 API 키는 전달되지 않음
+
+`setup`은 서버 주소, 워커 토큰(서버의 `SQUIDWARD_WORKER_TOKEN` 값), 워커 이름, Claude 토큰을 묻고, 접속을 확인한 뒤 저장. 첫 `start`는 `claude`를 실행할 이미지를 빌드하므로 1분 안팎 소요.
 
 ```sh
 ./squidward worker setup
@@ -95,16 +115,22 @@ LLM 머신에서 실행. `setup`은 서버 주소, 워커 토큰(서버의 `SQUI
 
 | 명령 | 동작 |
 |---|---|
-| `worker setup` | 서버 주소, 워커 토큰, 이름 저장. 다시 실행하면 빈 입력은 기존 값 유지 |
-| `worker start` | 설정, `claude`, 로그인, 서버, 토큰을 점검하고 백그라운드 실행. 다음 로그인부터 자동 시작 |
-| `worker stop` | 하던 작업을 서버에 반납하고 정지. 자동 시작 해제 |
+| `worker setup` | 서버 주소, 워커 토큰, 이름, Claude 토큰 저장. 다시 실행하면 빈 입력은 기존 값 유지 |
+| `worker start` | Docker, Claude 토큰, 이미지, 서버, 워커 토큰을 점검하고 백그라운드 실행. 다음 로그인부터 자동 시작 |
+| `worker stop` | 하던 작업을 서버에 반납하고 정지. 자동 시작 해제. 컨테이너, 중계, 네트워크 삭제 |
 | `worker status` | 지금 일할 수 있는지와 이유, 해결 명령. 정상이면 exit 0, 아니면 1 |
 | `worker logs` | 최근 로그. `-f`로 이어 보기 |
 | `worker run` | 터미널에서 직접 실행. 설정은 `worker run -h` |
 
 - `start`, `stop`은 macOS(`launchd`)만 지원
 - `squidward`를 업그레이드하거나 설정을 바꾼 뒤에는 `worker start`를 다시 실행
-- 설정과 로그의 위치는 macOS의 `~/Library/Application Support/squidward`, Linux의 `~/.config/squidward`. 토큰이 든 설정 파일의 권한은 0600
+- 설정과 로그의 위치는 macOS의 `~/Library/Application Support/squidward`, Linux의 `~/.config/squidward`. 토큰이 든 파일의 권한은 0600
+- Claude 토큰은 같은 위치의 `claude.env`에 저장. 구독 대신 Anthropic API 키를 쓰려면 이 파일에 `ANTHROPIC_API_KEY=...` 지정
+- Docker가 꺼져 있으면 워커는 멈추지 않고 대기. 켜지면 자동으로 이어서 처리
+- 작업 컨테이너가 접속할 수 있는 곳은 `api.anthropic.com:443`뿐. LLM 게이트웨이를 쓰려면 `claude.env`에 `ANTHROPIC_BASE_URL` 지정. 그 host:port만 통과
+- 프록시가 필요한 망에서는 Docker 설정(`~/.docker/config.json`)의 `proxies` 사용. `http://` 프록시만 지원. 바꾼 뒤 `worker stop`, `worker start`
+- 중계의 거절 기록은 `docker logs squidward-relay-<설치 ID>`. 설치 ID는 `docker ps`의 컨테이너 이름에서 확인
+- Docker가 꺼진 상태의 `worker stop` 뒤에는 컨테이너와 네트워크가 남을 수 있음. Docker를 켜고 `worker stop` 다시 실행
 - 환경 변수 `SQUIDWARD_SERVER`, `SQUIDWARD_WORKER_TOKEN`, `SQUIDWARD_WORKER_NAME`은 `setup`과 `run`에서 저장된 값보다 우선. 백그라운드 워커에는 미전달
 - `squidward` 실행 파일을 옮기면 `worker start` 재실행 필요
 - 시험용으로 `SQUIDWARD_HOME`을 지정하면 설정, 상태, 로그, 서비스 등록이 실제 설치와 분리
@@ -174,17 +200,23 @@ curl -s "http://127.0.0.1:8080/v1/jobs/<id>?wait=30" \
 
 ### 전체 시나리오 확인
 
-실제 `claude`를 호출하므로 구독 한도 사용. 추가로 `curl`, `jq`, `sqlite3`, `lsof`, `openssl` 필요. macOS에서는 `launchd`에 임시 서비스를 등록했다가 해제.
+실제 Claude 토큰을 쓰므로 구독 한도 사용. 토큰 파일은 `CLAUDE_CODE_OAUTH_TOKEN=...` 한 줄. 추가로 `curl`, `jq`, `sqlite3`, `lsof`, `openssl`, `shasum` 필요. macOS에서는 `launchd`에 임시 서비스를 등록했다가 해제.
 
 ```sh
-scripts/poc.sh
+SQUIDWARD_POC_CLAUDE_ENV=<토큰 파일> scripts/poc.sh
+```
+
+Claude 토큰 없이 격리만 확인하는 시험. 가짜 API를 사용하며 Docker 필요.
+
+```sh
+SQUIDWARD_DOCKER_TEST=1 go test ./internal/claude
 ```
 
 ### 관리자 웹 UI
 
 서버가 API와 다른 포트에서 제공. 기본 주소는 `http://127.0.0.1:8081`, 로그인에는 `SQUIDWARD_ADMIN_TOKEN` 사용.
 
-- 개요: 지금 작업이 처리되는지, 호출자별 대기 수, 워커별 상태와 멈춘 이유, 로그인 만료, 상태별 작업 수, 최근 실패
+- 개요: 지금 작업이 처리되는지, 호출자별 대기 수, 워커별 상태와 멈춘 이유, 토큰의 예상 만료일, 상태별 작업 수, 최근 실패
 - 작업: 상태와 호출자로 거르는 목록, 요청과 결과, 시도 이력, 토큰 수
 - API 키: 프로그램별 키의 발급과 폐기, 마지막 사용 시각
 - 조작: 대기 작업 취소, 실패 작업 다시 실행
@@ -204,7 +236,7 @@ scripts/poc.sh
 
 - 완료 7일 뒤 프롬프트와 결과 삭제. PoC에서는 계속 보관
 - 작업 중 잠자기 방지(`caffeinate`)
-- 컨테이너 이미지
+- 서버용 컨테이너 이미지
 - 서버와 워커의 버전 확인
 - 토큰 생성 명령
 - `claude -p` 이외의 실행부
@@ -215,15 +247,15 @@ scripts/poc.sh
 
 - **구독 로그인으로 띄운 서버를 다른 사람에게 여는 것은 금지.** Claude 구독 자격증명으로 다른 사용자의 요청을 대신 처리하는 것은 [약관](https://code.claude.com/docs/en/legal-and-compliance) 위반. 운영자 한 명이 자기 프로그램에 쓰는 것이 squidward의 전제.
 - **개인 자동화의 허용 여부는 보장 불가.** 구독 한도의 전제는 일반적인 개인 사용. 약관 확인과 판단은 운영자의 몫.
-- **Claude 로그인 정보는 다루지 않음.** 읽기와 서버 전송 모두 없음. Claude Code 설치와 로그인은 운영자가 직접 할 일.
+- **Claude 토큰은 LLM 머신에만 저장.** 서버나 프로젝트 개발자에게 전송하지 않음. 발급은 운영자가 직접 할 일.
 
 ### 보안과 개인정보
 
 - **서버 앞단에 TLS 필수.** 서버는 평문 HTTP로 수신. 리버스 프록시 없이 외부에 열면 토큰과 프롬프트가 그대로 노출.
 - **관리자 웹 UI 포트의 인터넷 공개 금지.** 보관 중인 모든 프롬프트와 결과가 보이는 화면. 원격 접속은 SSH 포트 포워딩이나 VPN 사용.
 - **프롬프트와 결과는 서버 디스크에 평문 저장.** 기본 보관 기간은 완료 후 7일.
-- **로그인한 계정의 이메일과 작업 디렉터리 경로가 모델에 노출.** 답변에 섞여 나올 가능성 있음.
-- **개인 파일이 없는 별도 OS 계정에서 워커 실행 권장.** 워커에서는 프롬프트로 LLM 머신의 파일을 읽는 경로를 막았지만, 이 차단은 Claude Code의 동작에 의존. Claude Code를 올린 뒤에는 `scripts/poc.sh`로 재확인 필요.
+- **`claude`는 LLM 머신의 파일과 계정 정보에 접근 불가.** 작업마다 새 컨테이너에서 실행하고 폴더를 연결하지 않음. 그 머신의 다른 서비스와 인터넷에도 접속 불가, 나가는 곳은 Claude API뿐. 컨테이너에 있는 비밀은 Claude 토큰뿐이며, 도구와 파일 읽기를 꺼서 보호.
+- **요청에 담은 내용은 모두 LLM에 전달.** 맥락으로 넣을 문서의 선별은 호출 프로그램의 몫.
 - **회사 망에서는 조직 정책 확인이 먼저.** 프롬프트가 호출 환경 밖으로 나가는 구조.
 
 ### 동작
@@ -232,7 +264,7 @@ scripts/poc.sh
 - **같은 프롬프트의 중복 실행 가능.** 실행 중에 머신이 멈추면 재시도.
 - **평소에 쓰는 Claude 한도를 공유.** 작업이 몰리면 직접 쓰는 Claude Code도 한도에 걸릴 가능성.
 - **OpenAI·Anthropic API와 호환되지 않음.** `temperature`, `max_tokens`, 도구 사용 미지원. 스트리밍의 이벤트 형식도 다름.
-- **Claude Code 업데이트로 동작이 깨질 가능성.** `claude -p`의 기본값이 구독 로그인을 읽지 않는 모드로 바뀔 예정.
+- **Claude Code의 버전은 고정.** 이미지에 확인한 버전을 설치. LLM 머신의 Claude Code를 업데이트해도 워커에는 영향 없음.
 
 ## 문서
 

@@ -29,6 +29,20 @@ func (p Paths) Lock() string     { return filepath.Join(p.Dir, "worker.lock") }
 func (p Paths) Log() string      { return filepath.Join(p.Dir, "worker.log") }
 func (p Paths) CrashLog() string { return filepath.Join(p.Dir, "crash.log") }
 
+func (p Paths) ExtraLock() string { return filepath.Join(p.Dir, "extra.lock") }
+
+// extraInstall 은 추가 워커의 식별값. 첫 워커의 정리 대상에서 제외.
+func (p Paths) extraInstall() string { return p.Install() + ".extra" }
+
+// ClaudeEnv 는 Claude 토큰 파일.
+func (p Paths) ClaudeEnv() string { return filepath.Join(p.Dir, "claude.env") }
+
+// Install 은 이 설치의 컨테이너를 구분하는 값. 설정 디렉터리마다 다름.
+func (p Paths) Install() string {
+	sum := sha256.Sum256([]byte(p.Dir))
+	return hex.EncodeToString(sum[:8])
+}
+
 // ResolvePaths 는 SQUIDWARD_HOME 이 있으면 모든 파일을 그 아래에 두고 서비스 이름에 구분자를 붙임.
 func ResolvePaths(getenv func(string) string) (Paths, error) {
 	if home := getenv(homeEnv); home != "" {
