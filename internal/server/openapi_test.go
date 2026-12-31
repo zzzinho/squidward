@@ -36,7 +36,7 @@ func TestOpenAPIIsPublic(t *testing.T) {
 	f := newServer(t)
 	w := httptest.NewRecorder()
 	f.h.ServeHTTP(w, httptest.NewRequest("GET", "/openapi.json", nil))
-	if w.Code != 200 || w.Header().Get("Content-Type") != "application/json" || !json.Valid(w.Body.Bytes()) {
+	if w.Code != 200 || w.Header().Get("Content-Type") != "application/json; charset=utf-8" || !json.Valid(w.Body.Bytes()) {
 		t.Errorf("got %d %q, valid JSON %v", w.Code, w.Header().Get("Content-Type"), json.Valid(w.Body.Bytes()))
 	}
 }
