@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zzzinho/squidward/internal/api"
 	"github.com/zzzinho/squidward/internal/worker"
 )
 
@@ -22,6 +23,11 @@ type State struct {
 	Docker         string `json:"docker"`
 	Executable     string `json:"executable"`
 	ConfigRevision string `json:"config_revision"`
+}
+
+// heldForBilling 은 추가 요금 때문에 멈춘 상태. 로그인 때의 자동 시작으로는 풀리지 않고 start 만 해제.
+func (s *State) heldForBilling() bool {
+	return s != nil && s.State == api.Stopped && s.Cause == worker.CauseBilling
 }
 
 func readState(p Paths) (*State, error) {

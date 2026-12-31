@@ -39,6 +39,8 @@ const (
 	CauseLogin     Cause = "login"
 	CauseRunner    Cause = "runner"
 	CauseRateLimit Cause = "rate_limit"
+	// CauseBilling 은 추가 요금이 생겼거나 생길 수 있는 상태.
+	CauseBilling Cause = "billing"
 	// CauseNotReady 는 멈추지 않고 실행 환경을 기다리는 상태.
 	CauseNotReady Cause = "not_ready"
 )
@@ -138,8 +140,10 @@ type Worker struct {
 	limit rest
 	// blocked 는 실행 환경이 없는 이유. 비어 있으면 작업을 가져올 수 있음.
 	blocked string
+	// billing 은 과금 때문에 곧 정지한다는 표시. 비어 있지 않으면 새 작업을 실행하지 않음.
+	billing string
 	stopped *stopError
-	// status, snapshot 의 상태 필드는 위 넷에서 계산.
+	// status, snapshot 의 상태 필드는 jobs, limit, blocked, stopped 에서 계산.
 	status   api.WorkerStatus
 	snapshot Snapshot
 	observed Snapshot
@@ -284,8 +288,11 @@ func (w *Worker) loop(ctx context.Context, l lane) error {
 		}
 		// 다른 통로의 휴식이나 대기 전에 보낸 claim 은 그 뒤에도 작업을 받을 수 있음.
 		var hold string
+		var halting bool
 		w.update(func() {
 			switch {
+			case w.billing != "":
+				hold, halting = w.billing, true
 			case w.blocked != "":
 				hold = w.blocked
 			case time.Now().Before(w.limit.until):
@@ -296,11 +303,18 @@ func (w *Worker) loop(ctx context.Context, l lane) error {
 		})
 		if hold != "" {
 			w.giveBack(ctx, claim, hold)
+			if halting {
+				// 정지 이유는 과금을 확인한 통로가 반환.
+				return nil
+			}
 			continue
 		}
 		w.announce(ctx)
 		result := w.handle(ctx, claim)
 		w.update(func() { w.jobs[l] = currentJob{} })
+		if result.Billing != "" {
+			return &stopError{CauseBilling, result.Billing}
+		}
 		switch result.Verdict {
 		case llm.LoggedOut:
 			return &stopError{CauseLogin, result.Reason}
@@ -435,6 +449,11 @@ func (w *Worker) handle(ctx context.Context, claim *api.Claim) llm.Result {
 	timeoutCtx, cancelTimeout := context.WithTimeout(runCtx, w.cfg.Timeout)
 	result := w.runner.Run(timeoutCtx, claim.Request, chunk)
 	cancelTimeout()
+	// 다른 통로가 새 작업을 실행하지 않도록 보고 전에 표시.
+	if result.Billing != "" {
+		w.log.Warn("extra usage possible, stopping", "job", claim.ID)
+		w.update(func() { w.billing = result.Billing })
+	}
 	// 다른 통로가 새 작업을 가져가지 않도록 보고 전에 휴식 시작.
 	if result.Verdict == llm.RateLimited {
 		w.log.Warn("rate limited, resting", "for", w.cfg.RateLimitRest)

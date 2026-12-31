@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/zzzinho/squidward/internal/api"
+	"github.com/zzzinho/squidward/internal/server"
 	"github.com/zzzinho/squidward/internal/store"
 )
 
@@ -197,8 +198,29 @@ func jobsURL(f store.Filter, page int) string {
 	return "/jobs?" + q.Encode()
 }
 
+var sourceLabels = map[api.Source]string{api.SourceAPI: "API", api.SourceLocal: "로컬"}
+
+// apiLine 은 API 처리의 현재 상태 한 줄.
+func apiLine(s server.APIState, now time.Time) (text, level string) {
+	if !s.Configured {
+		return "미설정", ""
+	}
+	text, level = "사용 중", "ok"
+	if s.Local {
+		text, level = "크레딧 소진으로 로컬 처리 중, 다음 작업으로 다시 확인", "warn"
+		if s.NextCheck.After(now) {
+			text = "크레딧 소진으로 로컬 처리 중, 다음 확인 " + stampOf(s.NextCheck, now).Exact
+		}
+	}
+	if !s.AuthFailedAt.IsZero() {
+		text, level = text+". 최근 인증 실패 "+stampOf(s.AuthFailedAt, now).Relative+", API 키 확인 필요", "bad"
+	}
+	return text, level
+}
+
 type overviewPage struct {
 	Headline, Level string
+	API, APILevel   string
 	// Waiting 은 대기 작업이 없으면 빈 문자열.
 	Waiting      string
 	Callers      []callerCount
@@ -215,7 +237,7 @@ func waiting(b store.Backlog, now time.Time) string {
 	return fmt.Sprintf("대기 작업 %d개, 가장 오래된 것 %s", b.Count, span(now.Sub(b.Oldest)))
 }
 
-func overviewOf(o store.Overview, now time.Time) overviewPage {
+func overviewOf(o store.Overview, upstream server.APIState, now time.Time) overviewPage {
 	p := overviewPage{RecentFailed: jobsOf(o.RecentFailed, now)}
 	for _, b := range o.QueuedByCaller {
 		p.Callers = append(p.Callers, callerCount{
@@ -226,6 +248,14 @@ func overviewOf(o store.Overview, now time.Time) overviewPage {
 		p.Workers = append(p.Workers, workerOf(w, now))
 	}
 	p.Headline, p.Level = headline(p.Workers)
+	p.API, p.APILevel = apiLine(upstream, now)
+	// API 가 처리하는 동안에는 워커의 상태와 무관.
+	if upstream.Configured && !upstream.Local {
+		p.Headline, p.Level = "처리 가능: Claude API 로 처리", "ok"
+		if !upstream.AuthFailedAt.IsZero() {
+			p.Headline, p.Level = "처리 실패: Claude API 인증 실패", "bad"
+		}
+	}
 	p.Waiting = waiting(o.Queued, now)
 	for _, s := range []api.Status{api.Queued, api.Running, api.Succeeded, api.Failed} {
 		p.Counts = append(p.Counts, statusCount{Status: string(s), Label: statusLabels[s], Count: o.Counts[s]})
@@ -309,7 +339,7 @@ func blocksOf(all map[string]string, names ...string) []block {
 type attemptRow struct {
 	Number                    int
 	Worker, Kind, Level       string
-	Reason, Elapsed           string
+	Source, Reason, Elapsed   string
 	Started, Ended            stamp
 	InputTokens, OutputTokens int
 }
@@ -351,7 +381,7 @@ func detailOf(d store.JobDetail, now time.Time) detailPage {
 			level = "warn"
 		}
 		p.History = append(p.History, attemptRow{
-			Number: i + 1, Worker: a.WorkerName, Kind: kindLabels[a.Kind], Level: level, Reason: a.Reason,
+			Number: i + 1, Source: sourceLabels[a.Source], Worker: a.WorkerName, Kind: kindLabels[a.Kind], Level: level, Reason: a.Reason,
 			Elapsed: span(end.Sub(a.StartedAt)), Started: stampOf(a.StartedAt, now), Ended: stampOf(a.EndedAt, now),
 			InputTokens: a.InputTokens, OutputTokens: a.OutputTokens,
 		})

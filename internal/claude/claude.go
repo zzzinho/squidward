@@ -51,9 +51,15 @@ type Runner struct {
 	grace time.Duration
 }
 
-func (r *Runner) Run(ctx context.Context, req api.JobRequest, chunk func(string)) llm.Result {
+func (r *Runner) Run(ctx context.Context, req api.JobRequest, chunk func(string)) (result llm.Result) {
 	if _, err := os.Stat(r.EnvFile); err != nil {
 		return llm.Result{Verdict: llm.LoggedOut, Reason: "Claude 토큰 필요: 토큰 파일을 읽을 수 없음"}
+	}
+	// 읽지 못하면 구독으로 봄. API 키 운영자는 API 요금을 이미 선택.
+	token, _ := ReadToken(r.EnvFile)
+	subscription := !token.APIKey
+	if reason := creditModel(req.Model); subscription && reason != "" {
+		return llm.Result{Verdict: llm.TaskFailed, Reason: reason}
 	}
 	system := req.System
 	if system == "" {
@@ -80,6 +86,12 @@ func (r *Runner) Run(ctx context.Context, req api.JobRequest, chunk func(string)
 	}
 
 	out := &events{chunk: chunk}
+	// 중단이나 실패로 끝난 실행에도 과금 상태는 전달.
+	defer func() {
+		if subscription {
+			result.Billing = out.billing()
+		}
+	}()
 	generation := r.generation.Load()
 	runCtx, relayLost := r.watchRelay(ctx, generation)
 	stderr, err := r.container(runCtx, io.MultiReader(strings.NewReader(system), strings.NewReader(prompt)), out, command...)
@@ -119,6 +131,20 @@ func (r *Runner) Run(ctx context.Context, req api.JobRequest, chunk func(string)
 		}
 	}
 	return result
+}
+
+// creditModel 은 구독의 `claude -p` 가 묻지 않고 사용량 크레딧에 청구할 수 있는 모델의 거절 이유. 아니면 빈 값.
+// 별칭의 대상은 이미지에 고정한 Claude Code 버전 기준이라 버전을 올릴 때 다시 확인.
+func creditModel(model string) string {
+	switch m := strings.ToLower(strings.TrimSpace(model)); {
+	case strings.Contains(m, "fable"):
+		return "Fable 모델은 처리하지 않음: `claude -p` 는 사용량 크레딧 대상 요청을 묻지 않고 청구"
+	case strings.Contains(m, "[1m]"):
+		return "[1m] 모델은 처리하지 않음: 요금제에 따라 1M 맥락이 사용량 크레딧에 청구. 접미사 없는 이름 사용"
+	case m == "default":
+		return "default 별칭은 처리하지 않음: 계정 설정에 따라 Fable 로 풀릴 수 있음. 모델 이름 지정 필요"
+	}
+	return ""
 }
 
 // diagnose 는 claude 의 결과 없이 끝난 실패가 실행 환경의 것인지 판정.
@@ -196,6 +222,27 @@ type events struct {
 	line   []byte
 	tooBig bool
 	result *message
+	// limit 의 참은 한 번 보면 유지.
+	limit rateLimit
+}
+
+// rateLimit 은 rate_limit_event 에서 과금 판정에 쓰는 필드.
+type rateLimit struct {
+	OverageStatus  string `json:"overageStatus"`
+	IsUsingOverage bool   `json:"isUsingOverage"`
+	OverageEnabled bool   `json:"overageEnabled"`
+}
+
+// billing 은 추가 요금이 생겼거나 생길 수 있는 이유. 이벤트가 없으면 알 수 없어 빈 값.
+func (e *events) billing() string {
+	const fix = ". claude.ai Settings > Usage 에서 사용량 크레딧을 끈 뒤 `squidward worker start`"
+	switch {
+	case e.limit.IsUsingOverage:
+		return "추가 요금 발생: 구독 한도를 넘은 요청이 사용량 크레딧에 청구됨" + fix
+	case e.limit.OverageEnabled:
+		return "추가 요금 가능: 사용량 크레딧이 켜져 있어 구독 한도를 넘으면 청구" + fix
+	}
+	return ""
 }
 
 func (e *events) Write(p []byte) (int, error) {
@@ -234,11 +281,17 @@ func (e *events) read() {
 				Text string `json:"text"`
 			} `json:"delta"`
 		} `json:"event"`
+		RateLimit rateLimit `json:"rate_limit_info"`
 	}
 	if json.Unmarshal(line, &head) != nil {
 		return
 	}
 	switch head.Type {
+	case "rate_limit_event":
+		info := head.RateLimit
+		e.limit.IsUsingOverage = e.limit.IsUsingOverage || info.IsUsingOverage
+		e.limit.OverageEnabled = e.limit.OverageEnabled || info.OverageEnabled ||
+			info.OverageStatus == "allowed" || info.OverageStatus == "allowed_warning"
 	case "result":
 		var m message
 		if json.Unmarshal(line, &m) == nil {

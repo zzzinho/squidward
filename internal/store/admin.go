@@ -38,6 +38,7 @@ type Attempt struct {
 	Kind                      api.OutcomeKind
 	Reason                    string
 	InputTokens, OutputTokens int
+	Source                    api.Source
 }
 
 type JobDetail struct {
@@ -226,7 +227,7 @@ func (s *Store) Detail(ctx context.Context, id string) (JobDetail, error) {
 			d.Result = &result.String
 		}
 		rows, err := tx.QueryContext(ctx, `
-			SELECT worker_name, started_at, ended_at, kind, reason, input_tokens, output_tokens
+			SELECT worker_name, started_at, ended_at, kind, reason, input_tokens, output_tokens, source
 			FROM attempts WHERE job_id = ? ORDER BY rowid`, id)
 		if err != nil {
 			return err
@@ -235,7 +236,7 @@ func (s *Store) Detail(ctx context.Context, id string) (JobDetail, error) {
 		for rows.Next() {
 			var a Attempt
 			var started, ended sql.NullInt64
-			if err := rows.Scan(&a.WorkerName, &started, &ended, &a.Kind, &a.Reason, &a.InputTokens, &a.OutputTokens); err != nil {
+			if err := rows.Scan(&a.WorkerName, &started, &ended, &a.Kind, &a.Reason, &a.InputTokens, &a.OutputTokens, &a.Source); err != nil {
 				return err
 			}
 			a.StartedAt, a.EndedAt = fromNanos(started), fromNanos(ended)

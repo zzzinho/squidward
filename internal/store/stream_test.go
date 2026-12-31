@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zzzinho/squidward/internal/api"
 )
@@ -168,10 +169,15 @@ func seedOld(t *testing.T, path string, version int) {
 		}
 	}
 	old := schemaV3
+	// 버전 5 는 버전 4 의 파일을 이전해 만듦.
+	seed := version
+	if version == 5 {
+		seed = 4
+	}
 	if version >= 4 {
 		old = schemaV4
 	}
-	exec(old + fmt.Sprintf("\nPRAGMA user_version = %d;", version))
+	exec(old + fmt.Sprintf("\nPRAGMA user_version = %d;", seed))
 	exec(`INSERT INTO keys (id, caller, hash, hint, created_at) VALUES ('k', 'blog', ?, 'cret', 1)`, hashKey("sqw_secret"))
 	insert := `INSERT INTO jobs (id, caller, idempotency_key, request_hash, target, model, system, prompt, json_schema, status, lease_token, lease_until, created_at, queued_at, expires_at, finished_at, result)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -191,6 +197,19 @@ func seedOld(t *testing.T, path string, version int) {
 	} else {
 		exec(`INSERT INTO turns (target, caller, seq) VALUES ('worker', 'blog', 7), ('session', 'report', 9)`)
 	}
+	if version == 5 {
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := migrateV4(tx, time.Unix(0, 8)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		exec(`PRAGMA user_version = 5`)
+	}
 }
 
 // describe 는 공백 차이를 뺀 스키마.
@@ -206,7 +225,8 @@ func describe(t *testing.T, db *sql.DB) []string {
 		if err := rows.Scan(&s); err != nil {
 			t.Fatal(err)
 		}
-		out = append(out, strings.ReplaceAll(strings.Join(strings.Fields(s), " "), ", ", ","))
+		flat := strings.ReplaceAll(strings.Join(strings.Fields(s), " "), " ,", ",")
+		out = append(out, strings.NewReplacer(", ", ",", " )", ")").Replace(flat))
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
@@ -284,6 +304,15 @@ func TestMigrate(t *testing.T) {
 				t.Errorf("err = %v", err)
 			}
 		}},
+		{"옛 시도와 끝난 작업의 출처는 local", func(t *testing.T, s *Store) {
+			job, err := s.Get(ctx, blog, "worker-succeeded")
+			if err != nil || job.Source != api.SourceLocal {
+				t.Errorf("got %+v %v", job, err)
+			}
+			if d := detail(t, s, "worker-running"); d.History[0].Source != api.SourceLocal {
+				t.Errorf("got %+v", d.History)
+			}
+		}},
 		{"차례 유지, 세션 작업은 배정하지 않음", func(t *testing.T, s *Store) {
 			for _, want := range []string{"report-queued", "worker-queued", ""} {
 				c, _, err := s.Claim(ctx, false, "")
@@ -300,7 +329,7 @@ func TestMigrate(t *testing.T) {
 			}
 		}},
 	}
-	for _, version := range []int{3, 4} {
+	for _, version := range []int{3, 4, 5} {
 		for _, tt := range tests {
 			t.Run(fmt.Sprintf("버전 %d/%s", version, tt.name), func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "jobs.db")
@@ -325,7 +354,7 @@ func TestOpenKeepsUnsupportedFile(t *testing.T) {
 	}{
 		{"버전 1 은 거절", 1, ""},
 		{"버전 2 는 거절", 2, ""},
-		{"새 버전이 만든 파일은 거절", 6, ""},
+		{"새 버전이 만든 파일은 거절", 7, ""},
 		{"버전 3 의 첫 단계가 실패하면 그대로", 3, `CREATE TABLE turns_old (x)`},
 		// target 을 읽는 view 는 마지막 단계의 열 삭제를 실패시킴.
 		{"버전 3 의 마지막 단계가 실패하면 앞 단계까지 취소", 3, `CREATE VIEW targets AS SELECT target FROM jobs`},

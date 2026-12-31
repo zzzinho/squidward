@@ -116,3 +116,49 @@ func TestRunCommand(t *testing.T) {
 		})
 	}
 }
+
+func TestBillingStopHoldsUntilStart(t *testing.T) {
+	held := State{PID: 7, Service: true, Snapshot: worker.Snapshot{State: api.Stopped, Cause: worker.CauseBilling, Reason: "추가 요금 발생"}}
+	other := held
+	other.Cause = worker.CauseToken
+	tests := []struct {
+		name  string
+		state State
+		args  []string
+		runs  bool
+	}{
+		{"로그인 때의 자동 시작은 멈춘 채로 둠", held, []string{"run", "--service"}, false},
+		{"다른 이유로 멈췄으면 자동 시작", other, []string{"run", "--service"}, true},
+		{"터미널에서 직접 실행하면 시작", held, []string{"run"}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newWorld(t)
+			w.dockerMissing = true
+			w.save(saved)
+			w.live(tt.state)
+			w.command(tt.args...)
+			got, err := readState(w.cli.Paths)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// 시작한 워커는 docker 를 찾지 못해 다른 이유를 남김.
+			if runs := got.Cause == worker.CauseRunner; runs != tt.runs || locked(w.cli.Paths) {
+				t.Errorf("state = %+v", got)
+			}
+			if !tt.runs && *got != tt.state {
+				t.Errorf("멈춘 이유가 바뀜: %+v", got)
+			}
+		})
+	}
+	t.Run("start 는 해제하고 시작", func(t *testing.T) {
+		w := newWorld(t)
+		w.save(saved)
+		w.live(held)
+		var before *State
+		w.starts = func(*State) { before, _ = readState(w.cli.Paths) }
+		if text, err := w.command("start"); err != nil || len(w.installed) != 1 || before.heldForBilling() {
+			t.Errorf("start = %v, 직전 상태 %+v\n%s", err, before, text)
+		}
+	})
+}

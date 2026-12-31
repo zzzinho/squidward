@@ -398,6 +398,35 @@ func TestHeadline(t *testing.T) {
 	}
 }
 
+func TestAPIStateIsShown(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name  string
+		state server.APIState
+		want  []string
+	}{
+		{"미설정이면 워커 상태가 제목", server.APIState{}, []string{"처리 불가: 접속한 워커 없음", "미설정"}},
+		{"사용 중이면 워커가 없어도 처리 가능", server.APIState{Configured: true}, []string{"처리 가능: Claude API 로 처리", "사용 중"}},
+		{"소진이면 다음 확인 시각과 워커 상태", server.APIState{Configured: true, Local: true, NextCheck: now.Add(10 * time.Minute)},
+			[]string{"처리 불가: 접속한 워커 없음", "크레딧 소진으로 로컬 처리 중, 다음 확인 2026-01-01 12:10:00 UTC"}},
+		{"확인할 때가 지나면 다음 작업으로 확인", server.APIState{Configured: true, Local: true, NextCheck: now.Add(-time.Minute)},
+			[]string{"크레딧 소진으로 로컬 처리 중, 다음 작업으로 다시 확인"}},
+		{"인증 실패", server.APIState{Configured: true, AuthFailedAt: now.Add(-time.Minute)},
+			[]string{"처리 실패: Claude API 인증 실패", "최근 인증 실패 1분 전, API 키 확인 필요"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			page := overviewOf(store.Overview{}, tt.state, now)
+			got := page.Headline + "\n" + page.API
+			for _, want := range tt.want {
+				if !strings.Contains(got, want) {
+					t.Errorf("got %q, want %q", got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestPortsServeOnlyTheirPaths(t *testing.T) {
 	h := newHarness(t)
 	h.login()

@@ -214,6 +214,123 @@ func TestRunFailures(t *testing.T) {
 	}
 }
 
+// limitEvent 는 Claude Code 2.1.358 이 낸 rate_limit_event 에서 overage 필드의 값만 바꾼 것.
+func limitEvent(overage string) string {
+	return `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798365600,"rateLimitType":"five_hour",` + overage + `}}`
+}
+
+func TestBilling(t *testing.T) {
+	const (
+		// observed 는 실제로 받은 값 그대로.
+		observed = `"overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false`
+		charged  = "추가 요금 발생"
+		possible = "추가 요금 가능"
+	)
+	tests := []struct {
+		name   string
+		events []string
+		want   string
+	}{
+		{name: "이벤트가 없으면 알 수 없어 계속"},
+		{name: "실제로 받은 크레딧 거절은 계속", events: []string{limitEvent(observed)}},
+		{name: "overage 필드가 없으면 계속", events: []string{`{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}`}},
+		{name: "크레딧으로 처리 중이면 과금 발생", events: []string{limitEvent(`"overageStatus":"allowed","isUsingOverage":true`)}, want: charged},
+		{name: "overageStatus allowed 는 과금 가능", events: []string{limitEvent(`"overageStatus":"allowed","isUsingOverage":false`)}, want: possible},
+		{name: "overageStatus allowed_warning 은 과금 가능", events: []string{limitEvent(`"overageStatus":"allowed_warning"`)}, want: possible},
+		{name: "overageEnabled 는 과금 가능", events: []string{limitEvent(`"overageEnabled":true`)}, want: possible},
+		{name: "뒤의 거절 이벤트가 앞의 판정을 지우지 않음", events: []string{limitEvent(`"isUsingOverage":true`), limitEvent(observed)}, want: charged},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := &events{}
+			e.Write([]byte(strings.Join(tt.events, "\n")))
+			e.finish()
+			got := e.billing()
+			if (tt.want == "") != (got == "") || !strings.HasPrefix(got, tt.want) {
+				t.Errorf("billing() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRunBilling(t *testing.T) {
+	event := limitEvent(`"overageStatus":"allowed"`)
+	ok := `echo '` + event + `'; echo '{"type":"result","is_error":false,"result":"ok"}'`
+	tests := []struct {
+		name    string
+		run     string
+		apiKey  bool
+		verdict llm.Verdict
+		billing bool
+	}{
+		{name: "구독의 성공 결과에 과금 상태를 함께 전달", run: ok, verdict: llm.Succeeded, billing: true},
+		{name: "result 없이 끝난 실행도 과금 상태 전달", run: `echo '` + event + `'; exit 137`, verdict: llm.Transient, billing: true},
+		{name: "API 키 운영자는 정지하지 않음", run: ok, apiKey: true, verdict: llm.Succeeded},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, _ := fakeDocker(t, fake{run: tt.run})
+			if tt.apiKey {
+				useAPIKey(t, r)
+			}
+			got := r.Run(context.Background(), api.JobRequest{Model: "m", Prompt: "p"}, nil)
+			if got.Verdict != tt.verdict || (got.Billing != "") != tt.billing {
+				t.Errorf("got %+v", got)
+			}
+		})
+	}
+}
+
+func useAPIKey(t *testing.T, r *Runner) {
+	t.Helper()
+	if err := os.WriteFile(r.EnvFile, []byte("ANTHROPIC_API_KEY=fake-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunCreditModels(t *testing.T) {
+	tests := []struct {
+		name   string
+		model  string
+		apiKey bool
+		refuse bool
+	}{
+		{name: "fable 별칭 거절", model: "fable", refuse: true},
+		{name: "Fable 전체 ID 거절", model: "claude-fable-5-2", refuse: true},
+		{name: "제공자 접두사가 붙은 Fable 거절", model: "us.anthropic.claude-fable-5-1", refuse: true},
+		{name: "대소문자와 공백이 달라도 Fable 거절", model: " Claude-FABLE-5 ", refuse: true},
+		{name: "fable[1m] 거절", model: "fable[1m]", refuse: true},
+		{name: "구독 요금제의 크레딧 대상인 Sonnet 4.6 1M 거절", model: "claude-sonnet-4-6[1m]", refuse: true},
+		{name: "4.6 으로 풀릴 수 있는 opus[1M] 거절", model: "opus[1M]", refuse: true},
+		{name: "opusplan[1m] 거절", model: "opusplan[1m]", refuse: true},
+		{name: "계정 설정을 따르는 default 거절", model: "Default", refuse: true},
+		{name: "opus 와 같은 best 는 처리", model: "best"},
+		{name: "opusplan 은 처리", model: "opusplan"},
+		{name: "opus 는 처리", model: "opus"},
+		{name: "sonnet 전체 ID 는 처리", model: "claude-sonnet-4-6"},
+		{name: "haiku 는 처리", model: "haiku"},
+		{name: "API 키 운영자는 Fable 처리", model: "fable", apiKey: true},
+		{name: "API 키 운영자는 [1m] 처리", model: "sonnet[1m]", apiKey: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, rec := fakeDocker(t, fake{})
+			if tt.apiKey {
+				useAPIKey(t, r)
+			}
+			got := r.Run(context.Background(), api.JobRequest{Model: tt.model, Prompt: "p"}, nil)
+			want := llm.Succeeded
+			if tt.refuse {
+				want = llm.TaskFailed
+			}
+			started := read(t, filepath.Join(rec, "calls")) != ""
+			if got.Verdict != want || started == tt.refuse || (tt.refuse && got.Reason == "") {
+				t.Errorf("got %+v, docker started = %v", got, started)
+			}
+		})
+	}
+}
+
 func TestRunCanceled(t *testing.T) {
 	// created 는 컨테이너. rm 은 컨테이너가 있을 때만 docker run 을 끝냄.
 	const rm = `if [ -e "$REC/created" ]; then kill "$(cat "$REC/pid")"; rm "$REC/created"; fi`

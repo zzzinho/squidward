@@ -79,6 +79,14 @@ func (c *CLI) start(ctx context.Context, bin string) error {
 	if err := createPrivate(c.Paths.CrashLog()); err != nil {
 		return err
 	}
+	if held, err := readState(c.Paths); err != nil {
+		return err
+	} else if held.heldForBilling() {
+		held.Cause = ""
+		if err := writeState(c.Paths, *held); err != nil {
+			return err
+		}
+	}
 	if err := c.Service.Install(ctx, spec); err != nil {
 		return err
 	}

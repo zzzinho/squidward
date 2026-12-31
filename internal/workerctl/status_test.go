@@ -52,6 +52,8 @@ func TestEvaluate(t *testing.T) {
 			ok: true, headline: "일할 수 있음", warning: "이미지 없음"},
 		{name: "로그인 문제로 멈춘 워커는 토큰 저장 뒤 start", change: stopped(worker.CauseLogin, "Claude 토큰 필요"),
 			headline: "워커 멈춤: Claude 토큰 필요", fixes: []string{"claude setup-token", "squidward worker setup", "squidward worker start"}},
+		{name: "추가 요금 때문에 멈춘 워커는 크레딧을 끈 뒤 start", change: stopped(worker.CauseBilling, "추가 요금 가능"),
+			headline: "워커 멈춤: 추가 요금 가능", fixes: []string{"claude.ai Settings > Usage 에서 사용량 크레딧 끄기", "squidward worker start"}},
 		{name: "토큰 거절로 멈춘 워커는 setup 뒤 start", change: func(f *facts) {
 			stopped(worker.CauseToken, "서버가 워커 토큰을 거절")(f)
 			f.ping = errTokenRejected

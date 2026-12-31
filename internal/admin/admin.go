@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/zzzinho/squidward/internal/api"
+	"github.com/zzzinho/squidward/internal/server"
 	"github.com/zzzinho/squidward/internal/store"
 )
 
@@ -48,6 +49,8 @@ var notices = map[string]string{
 type Config struct {
 	Token       string
 	WorkerToken string
+	// API 는 API 처리의 상태. nil 이면 미설정.
+	API func() server.APIState
 	// Now 가 nil 이면 time.Now.
 	Now func() time.Time
 }
@@ -57,6 +60,7 @@ type admin struct {
 	log   *slog.Logger
 	token [sha256.Size]byte
 	now   func() time.Time
+	api   func() server.APIState
 	pages map[string]*template.Template
 
 	mu sync.Mutex
@@ -74,7 +78,10 @@ func New(st *store.Store, cfg Config, log *slog.Logger) (http.Handler, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	a := &admin{store: st, log: log, token: sha256.Sum256([]byte(cfg.Token)), now: cfg.Now,
+	if cfg.API == nil {
+		cfg.API = func() server.APIState { return server.APIState{} }
+	}
+	a := &admin{store: st, log: log, token: sha256.Sum256([]byte(cfg.Token)), now: cfg.Now, api: cfg.API,
 		pages: map[string]*template.Template{}, sessions: map[[sha256.Size]byte]time.Time{}}
 	for _, page := range []string{"login", "overview", "jobs", "job", "keys", "issued"} {
 		t, err := template.ParseFS(files, "templates/layout.html", "templates/"+page+".html")
@@ -217,7 +224,7 @@ func (a *admin) overview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.render(w, "overview", http.StatusOK,
-		view{Title: "개요", Nav: "overview", SignedIn: true, Refresh: true, Data: overviewOf(o, a.now())})
+		view{Title: "개요", Nav: "overview", SignedIn: true, Refresh: true, Data: overviewOf(o, a.api(), a.now())})
 }
 
 func (a *admin) jobs(w http.ResponseWriter, r *http.Request) {

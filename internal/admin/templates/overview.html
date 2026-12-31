@@ -2,6 +2,7 @@
 <section class="headline {{.Level}}">
 <h1>{{.Headline}}</h1>
 <p>{{if .Waiting}}{{.Waiting}}{{else}}대기 작업 없음{{end}}</p>
+<p>Claude API: {{if .APILevel}}<span class="{{.APILevel}}">{{.API}}</span>{{else}}<span class="muted">{{.API}}</span>{{end}}</p>
 </section>
 {{if .Callers}}
 <h2>호출자별 대기</h2>

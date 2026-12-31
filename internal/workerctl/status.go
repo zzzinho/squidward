@@ -175,6 +175,8 @@ func workerProblems(f facts) []problem {
 			p.fixes = []string{"squidward worker setup"}
 		case worker.CauseLogin:
 			p.fixes = tokenFixes
+		case worker.CauseBilling:
+			p.fixes = []string{"claude.ai Settings > Usage 에서 사용량 크레딧 끄기"}
 		}
 		return []problem{p}
 	case st != nil && st.State != api.Stopped:
