@@ -25,7 +25,7 @@ const (
 	lastUsedInterval = time.Minute
 )
 
-// 이름은 로그, 화면, 세션의 안내에 그대로 표시.
+// 이름은 로그와 화면에 그대로 표시.
 var callerName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`)
 
 // APIKey 는 호출자 키의 기록. 원문은 저장하지 않음. 빈 LastUsedAt, RevokedAt 은 값 없음.

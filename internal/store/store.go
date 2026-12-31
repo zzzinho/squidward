@@ -2,7 +2,6 @@
 package store
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -44,33 +43,110 @@ type Store struct {
 // State 는 로그에 남겨도 되는 작업 정보. Status 는 Finish 에서만 설정.
 type State struct {
 	Caller api.Caller
-	Target api.Target
 	Model  string
 	Status api.Status
 	// Attempts 는 차감된 시도 횟수.
 	Attempts int
 }
 
-// schemaVersion 은 PRAGMA user_version 값. migration 의 버전만 이전하고 다른 버전의 파일은 거절.
-const schemaVersion = 4
+// schemaVersion 은 PRAGMA user_version 값. migrationFrom 부터 차례로 이전하고 그 밖의 버전의 파일은 거절.
+const schemaVersion = migrationFrom + 2
 
 const migrationFrom = 3
 
-// migration 은 migrationFrom 에서 schemaVersion 으로의 이전. 결과 스키마는 새로 만든 것과 같아야 함.
-const migration = `
-ALTER TABLE jobs ADD COLUMN stream INTEGER NOT NULL DEFAULT 0;
-DROP INDEX jobs_queue;
-CREATE INDEX jobs_queue ON jobs (target, stream, caller, created_at) WHERE status = 'queued';
-ALTER TABLE turns RENAME TO turns_old;
-CREATE TABLE turns (
-	target TEXT NOT NULL,
-	stream INTEGER NOT NULL,
-	caller TEXT NOT NULL,
-	seq    INTEGER NOT NULL,
-	PRIMARY KEY (target, stream, caller)
-);
-INSERT INTO turns (target, stream, caller, seq) SELECT target, 0, caller, seq FROM turns_old;
-DROP TABLE turns_old;`
+// migrations 는 migrationFrom 부터 버전을 하나씩 올리는 이전. 결과 스키마는 새로 만든 것과 같아야 함.
+var migrations = [schemaVersion - migrationFrom]func(tx *sql.Tx, now time.Time) error{migrateV3, migrateV4}
+
+func migrateV3(tx *sql.Tx, _ time.Time) error {
+	_, err := tx.Exec(`
+		ALTER TABLE jobs ADD COLUMN stream INTEGER NOT NULL DEFAULT 0;
+		DROP INDEX jobs_queue;
+		CREATE INDEX jobs_queue ON jobs (target, stream, caller, created_at) WHERE status = 'queued';
+		ALTER TABLE turns RENAME TO turns_old;
+		CREATE TABLE turns (
+			target TEXT NOT NULL,
+			stream INTEGER NOT NULL,
+			caller TEXT NOT NULL,
+			seq    INTEGER NOT NULL,
+			PRIMARY KEY (target, stream, caller)
+		);
+		INSERT INTO turns (target, stream, caller, seq) SELECT target, 0, caller, seq FROM turns_old;
+		DROP TABLE turns_old;`)
+	return err
+}
+
+// migrateV4 는 세션 처리의 제거. 끝나지 않은 세션 작업은 failed, 끝난 작업과 시도 이력은 유지.
+func migrateV4(tx *sql.Tx, now time.Time) error {
+	const reason = "세션 처리 제거"
+	if _, err := tx.Exec(`
+		UPDATE attempts SET kind = ?, reason = ?, ended_at = ?
+		WHERE ended_at IS NULL AND job_id IN (SELECT id FROM jobs WHERE target = 'session' AND status = 'running')`,
+		api.TaskError, reason, now.UnixNano()); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		UPDATE jobs SET status = 'failed', reason = ?, finished_at = ?, lease_token = NULL, lease_until = NULL
+		WHERE target = 'session' AND status IN ('queued','running')`,
+		reason, now.UnixNano()); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		DROP INDEX jobs_queue;
+		ALTER TABLE jobs DROP COLUMN target;
+		CREATE INDEX jobs_queue ON jobs (stream, caller, created_at) WHERE status = 'queued';
+		ALTER TABLE turns RENAME TO turns_old;
+		CREATE TABLE turns (
+			stream INTEGER NOT NULL,
+			caller TEXT NOT NULL,
+			seq    INTEGER NOT NULL,
+			PRIMARY KEY (stream, caller)
+		);
+		INSERT INTO turns (stream, caller, seq) SELECT stream, caller, seq FROM turns_old WHERE target = 'worker';
+		DROP TABLE turns_old;`); err != nil {
+		return err
+	}
+	return rehash(tx)
+}
+
+// rehash 는 저장한 요청에서 request_hash 를 다시 계산. 업그레이드 뒤의 같은 멱등 키 재전송이 충돌이 되지 않기 위함.
+func rehash(tx *sql.Tx) error {
+	rows, err := tx.Query(`SELECT id, model, system, prompt, json_schema, stream FROM jobs WHERE idempotency_key IS NOT NULL`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	hashes := map[string]string{}
+	for rows.Next() {
+		var id string
+		var req api.JobRequest
+		var jsonSchema []byte
+		if err := rows.Scan(&id, &req.Model, &req.System, &req.Prompt, &jsonSchema, &req.Stream); err != nil {
+			return err
+		}
+		req.JSONSchema = jsonSchema
+		if hashes[id], err = requestHash(req); err != nil {
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for id, hash := range hashes {
+		if _, err := tx.Exec(`UPDATE jobs SET request_hash = ? WHERE id = ?`, hash, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func requestHash(req api.JobRequest) (string, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:]), nil
+}
 
 const schema = `
 CREATE TABLE jobs (
@@ -78,7 +154,6 @@ CREATE TABLE jobs (
 	caller            TEXT NOT NULL,
 	idempotency_key   TEXT,
 	request_hash      TEXT NOT NULL,
-	target            TEXT NOT NULL CHECK (target IN ('worker','session')),
 	model             TEXT NOT NULL,
 	system            TEXT NOT NULL,
 	prompt            TEXT NOT NULL,
@@ -101,15 +176,14 @@ CREATE INDEX jobs_status ON jobs (status, created_at);
 CREATE INDEX jobs_created ON jobs (created_at);
 CREATE INDEX jobs_caller ON jobs (caller, created_at);
 -- 배정이 호출자별 첫 대기 작업만 읽도록.
-CREATE INDEX jobs_queue ON jobs (target, stream, caller, created_at) WHERE status = 'queued';
+CREATE INDEX jobs_queue ON jobs (stream, caller, created_at) WHERE status = 'queued';
 -- 거의 모든 요청에서 도는 만료 확인이 대기 작업 전체를 읽지 않도록.
 CREATE INDEX jobs_expiry ON jobs (expires_at) WHERE status = 'queued';
 CREATE TABLE turns (
-	target TEXT NOT NULL,
 	stream INTEGER NOT NULL,
 	caller TEXT NOT NULL,
 	seq    INTEGER NOT NULL,
-	PRIMARY KEY (target, stream, caller)
+	PRIMARY KEY (stream, caller)
 );
 CREATE TABLE attempts (
 	job_id        TEXT NOT NULL REFERENCES jobs (id),
@@ -161,15 +235,15 @@ func Open(path string, opts Options) (*Store, error) {
 	}
 	// 연결 하나로 모든 트랜잭션을 직렬화.
 	db.SetMaxOpenConns(1)
-	if err := initSchema(db); err != nil {
+	if err := initSchema(db, opts.Now()); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("database %s: %w", path, err)
 	}
 	return &Store{db: db, opts: opts}, nil
 }
 
-// initSchema 는 빈 파일에 스키마를 생성하고 직전 버전의 파일을 이전. 둘 다 한 트랜잭션.
-func initSchema(db *sql.DB) error {
+// initSchema 는 빈 파일에 스키마를 생성하고 옛 버전의 파일을 이전. 둘 다 한 트랜잭션.
+func initSchema(db *sql.DB, now time.Time) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err
@@ -182,19 +256,24 @@ func initSchema(db *sql.DB) error {
 	if err := tx.QueryRow(`SELECT count(*) FROM sqlite_schema`).Scan(&objects); err != nil {
 		return err
 	}
-	var change string
 	switch {
 	case version == schemaVersion:
 		return nil
-	case version == migrationFrom:
-		change = migration
+	case version >= migrationFrom && version < schemaVersion:
+		for v := version; v < schemaVersion; v++ {
+			if err := migrations[v-migrationFrom](tx, now); err != nil {
+				return fmt.Errorf("schema version %d to %d: %w", v, v+1, err)
+			}
+		}
 	case version == 0 && objects == 0:
-		change = schema
+		if _, err := tx.Exec(schema); err != nil {
+			return fmt.Errorf("create schema: %w", err)
+		}
 	default:
-		return fmt.Errorf("스키마 버전 %d 은 지원하지 않음 (필요한 버전 %d, 이전 가능한 버전 %d). 파일을 옮기거나 지운 뒤 다시 실행 필요", version, schemaVersion, migrationFrom)
+		return fmt.Errorf("스키마 버전 %d 은 지원하지 않음 (필요한 버전 %d, 이전 가능한 버전 %d 이상). 파일을 옮기거나 지운 뒤 다시 실행 필요", version, schemaVersion, migrationFrom)
 	}
-	if _, err := tx.Exec(change + fmt.Sprintf("\nPRAGMA user_version = %d;", schemaVersion)); err != nil {
-		return fmt.Errorf("schema version %d to %d: %w", version, schemaVersion, err)
+	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -249,14 +328,10 @@ func (s *Store) sweep(ctx context.Context, tx *sql.Tx, now time.Time) error {
 
 // Create 는 작업 등록. 멱등 키의 범위는 caller 하나.
 func (s *Store) Create(ctx context.Context, caller api.Caller, req api.JobRequest, key string) (string, error) {
-	// 생략과 명시를 같은 요청으로 비교.
-	req.Target = cmp.Or(req.Target, api.TargetWorker)
-	body, err := json.Marshal(req)
+	hash, err := requestHash(req)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(body)
-	hash := hex.EncodeToString(sum[:])
 	var id string
 	err = s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
 		if key != "" {
@@ -273,9 +348,9 @@ func (s *Store) Create(ctx context.Context, caller api.Caller, req api.JobReques
 		}
 		id = rand.Text()
 		_, err := tx.ExecContext(ctx, `
-			INSERT INTO jobs (id, caller, idempotency_key, request_hash, target, model, system, prompt, json_schema, stream, status, created_at, queued_at, expires_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
-			id, caller, sql.NullString{String: key, Valid: key != ""}, hash, req.Target, req.Model, req.System, req.Prompt, []byte(req.JSONSchema), req.Stream,
+			INSERT INTO jobs (id, caller, idempotency_key, request_hash, model, system, prompt, json_schema, stream, status, created_at, queued_at, expires_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+			id, caller, sql.NullString{String: key, Valid: key != ""}, hash, req.Model, req.System, req.Prompt, []byte(req.JSONSchema), req.Stream,
 			now.UnixNano(), now.UnixNano(), now.Add(s.opts.TTL).UnixNano())
 		return err
 	})
@@ -308,20 +383,20 @@ func (s *Store) Get(ctx context.Context, caller api.Caller, id string) (api.Job,
 	return job, err
 }
 
-// nextJobRow 는 차례인 호출자의 가장 먼저 등록된 queued 작업. ?1 은 target, {stream} 은 nextJobRows 에서 채움.
+// nextJobRow 는 차례인 호출자의 가장 먼저 등록된 queued 작업. {stream} 은 nextJobRows 에서 채움.
 // 대기 중인 호출자를 jobs_queue 에서 하나씩 건너뛰며 찾아, 비용이 대기 작업 수가 아닌 호출자 수에 비례.
 const nextJobRow = `
 	WITH RECURSIVE waiting (caller) AS (
-		SELECT min(caller) FROM jobs WHERE status = 'queued' AND target = ?1 AND stream = {stream}
+		SELECT min(caller) FROM jobs WHERE status = 'queued' AND stream = {stream}
 		UNION ALL
-		SELECT (SELECT min(caller) FROM jobs WHERE status = 'queued' AND target = ?1 AND stream = {stream} AND caller > waiting.caller)
+		SELECT (SELECT min(caller) FROM jobs WHERE status = 'queued' AND stream = {stream} AND caller > waiting.caller)
 		FROM waiting WHERE caller IS NOT NULL
 	)
 	SELECT j.rowid FROM waiting
 	JOIN jobs j ON j.rowid = (
-		SELECT rowid FROM jobs WHERE status = 'queued' AND target = ?1 AND stream = {stream} AND caller = waiting.caller
+		SELECT rowid FROM jobs WHERE status = 'queued' AND stream = {stream} AND caller = waiting.caller
 		ORDER BY created_at, rowid LIMIT 1)
-	LEFT JOIN turns t ON t.target = ?1 AND t.stream = {stream} AND t.caller = waiting.caller
+	LEFT JOIN turns t ON t.stream = {stream} AND t.caller = waiting.caller
 	ORDER BY COALESCE(t.seq, 0), j.created_at, j.rowid LIMIT 1`
 
 // nextJobRows 는 stream 별 nextJobRow. 값을 바인딩하면 문장 컴파일 시간이 두 배라 상수로 넣음.
@@ -330,20 +405,15 @@ var nextJobRows = map[bool]string{
 	true:  strings.ReplaceAll(nextJobRow, "{stream}", "1"),
 }
 
-// Claim 은 target 의 queued 작업 중 stream 이 같은 것 하나를 임대. 없으면 nil. 차례도 stream 별.
-// only 가 비면 호출자를 번갈아 배정. 마지막 배정이 가장 오래된 호출자(없으면 먼저)의 등록 순서상 첫 작업.
-func (s *Store) Claim(ctx context.Context, target api.Target, stream bool, only api.Caller, workerID string) (*api.Claim, State, error) {
+// Claim 은 queued 작업 중 stream 이 같은 것 하나를 임대. 없으면 nil.
+// 호출자를 번갈아 배정. 마지막 배정이 가장 오래된 호출자(없으면 먼저)의 등록 순서상 첫 작업. 차례는 stream 별.
+func (s *Store) Claim(ctx context.Context, stream bool, workerID string) (*api.Claim, State, error) {
 	var claim *api.Claim
 	var state State
 	err := s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
 		c := api.Claim{LeaseToken: rand.Text()}
 		var row int64
-		query, args := nextJobRows[stream], []any{target}
-		if only != "" {
-			query, args = `SELECT rowid FROM jobs WHERE status = 'queued' AND target = ? AND stream = ? AND caller = ? ORDER BY created_at, rowid LIMIT 1`,
-				append(args, stream, only)
-		}
-		err := tx.QueryRowContext(ctx, query, args...).Scan(&row)
+		err := tx.QueryRowContext(ctx, nextJobRows[stream]).Scan(&row)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -353,15 +423,15 @@ func (s *Store) Claim(ctx context.Context, target api.Target, stream bool, only 
 		var jsonSchema []byte
 		if err := tx.QueryRowContext(ctx, `
 			UPDATE jobs SET status = 'running', lease_token = ?, lease_until = ? WHERE rowid = ?
-			RETURNING id, caller, target, model, system, prompt, json_schema, stream, attempts`,
+			RETURNING id, caller, model, system, prompt, json_schema, stream, attempts`,
 			c.LeaseToken, now.Add(s.opts.Lease).UnixNano(), row).
-			Scan(&c.ID, &c.Caller, &c.Request.Target, &c.Request.Model, &c.Request.System, &c.Request.Prompt, &jsonSchema, &c.Request.Stream, &state.Attempts); err != nil {
+			Scan(&c.ID, &c.Caller, &c.Request.Model, &c.Request.System, &c.Request.Prompt, &jsonSchema, &c.Request.Stream, &state.Attempts); err != nil {
 			return err
 		}
 		// 시각 대신 순번. 시계가 되돌아가거나 같은 값이어도 차례가 유지됨.
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO turns (target, stream, caller, seq) VALUES (?, ?, ?, (SELECT COALESCE(max(seq), 0) + 1 FROM turns))
-			ON CONFLICT (target, stream, caller) DO UPDATE SET seq = excluded.seq`, target, stream, c.Caller); err != nil {
+			INSERT INTO turns (stream, caller, seq) VALUES (?, ?, (SELECT COALESCE(max(seq), 0) + 1 FROM turns))
+			ON CONFLICT (stream, caller) DO UPDATE SET seq = excluded.seq`, stream, c.Caller); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `
@@ -371,7 +441,7 @@ func (s *Store) Claim(ctx context.Context, target api.Target, stream bool, only 
 			return err
 		}
 		c.Request.JSONSchema = jsonSchema
-		state.Caller, state.Target, state.Model = c.Caller, c.Request.Target, c.Request.Model
+		state.Caller, state.Model = c.Caller, c.Request.Model
 		claim = &c
 		return nil
 	})
@@ -379,35 +449,6 @@ func (s *Store) Claim(ctx context.Context, target api.Target, stream bool, only 
 		return nil, State{}, err
 	}
 	return claim, state, nil
-}
-
-// Waiting 은 target 과 stream 이 같은 대기 작업이 있는 호출자와 그 수. 이름순.
-func (s *Store) Waiting(ctx context.Context, target api.Target, stream bool) ([]api.CallerBacklog, error) {
-	var waiting []api.CallerBacklog
-	err := s.tx(ctx, func(tx *sql.Tx, _ time.Time) (err error) {
-		waiting, err = callerBacklogs(ctx, tx, `AND target = ? AND stream = ?`, target, stream)
-		return err
-	})
-	return waiting, err
-}
-
-// callerBacklogs 의 빈 condition 은 전체.
-func callerBacklogs(ctx context.Context, tx *sql.Tx, condition string, args ...any) ([]api.CallerBacklog, error) {
-	rows, err := tx.QueryContext(ctx,
-		`SELECT caller, count(*) FROM jobs WHERE status = 'queued' `+condition+` GROUP BY caller ORDER BY caller`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var waiting []api.CallerBacklog
-	for rows.Next() {
-		var b api.CallerBacklog
-		if err := rows.Scan(&b.Caller, &b.Count); err != nil {
-			return nil, err
-		}
-		waiting = append(waiting, b)
-	}
-	return waiting, rows.Err()
 }
 
 // Lease 는 token 이 현재 임대일 때의 만료 시각. 조각마다 불리므로 sweep 없이 읽기만.
@@ -448,8 +489,8 @@ func (s *Store) Finish(ctx context.Context, id, token string, o api.Outcome) (St
 	var state State
 	err := s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
 		err := tx.QueryRowContext(ctx,
-			`SELECT caller, target, model, attempts FROM jobs WHERE id = ? AND status = 'running' AND lease_token = ?`, id, token).
-			Scan(&state.Caller, &state.Target, &state.Model, &state.Attempts)
+			`SELECT caller, model, attempts FROM jobs WHERE id = ? AND status = 'running' AND lease_token = ?`, id, token).
+			Scan(&state.Caller, &state.Model, &state.Attempts)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrLeaseLost
 		}

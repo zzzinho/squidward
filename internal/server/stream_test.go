@@ -457,7 +457,7 @@ func TestRelayReleasesBuffers(t *testing.T) {
 			if _, err := f.st.Create(ctx, "blog", api.JobRequest{Model: "m", Prompt: "p", Stream: true}, ""); err != nil {
 				t.Fatal(err)
 			}
-			claim, _, err := f.st.Claim(ctx, api.TargetWorker, true, "", "")
+			claim, _, err := f.st.Claim(ctx, true, "")
 			if err != nil || claim == nil {
 				t.Fatal(claim, err)
 			}

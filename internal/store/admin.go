@@ -23,7 +23,6 @@ const (
 type JobSummary struct {
 	ID       string
 	Caller   api.Caller
-	Target   api.Target
 	Model    string
 	Status   api.Status
 	Attempts int
@@ -50,6 +49,12 @@ type JobDetail struct {
 	History          []Attempt
 }
 
+// CallerBacklog 는 호출자 하나의 대기 작업 수.
+type CallerBacklog struct {
+	Caller api.Caller
+	Count  int
+}
+
 // Backlog 의 Oldest 는 가장 오래 기다린 작업의 QueuedAt.
 type Backlog struct {
 	Count  int
@@ -58,10 +63,9 @@ type Backlog struct {
 
 type Overview struct {
 	Counts map[api.Status]int
-	// Queued 는 대상별 대기 작업. 대기 작업이 없는 대상은 항목 없음.
-	Queued map[api.Target]Backlog
-	// QueuedByCaller 는 두 대상을 합친 호출자별 대기 수. 이름순.
-	QueuedByCaller []api.CallerBacklog
+	Queued Backlog
+	// QueuedByCaller 는 호출자별 대기 수. 이름순.
+	QueuedByCaller []CallerBacklog
 	Workers        []Worker
 	RecentFailed   []JobSummary
 }
@@ -85,10 +89,10 @@ func (s *Store) Overview(ctx context.Context) (Overview, error) {
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		if o.Queued, err = backlogs(ctx, tx); err != nil {
+		if o.Queued, err = backlog(ctx, tx); err != nil {
 			return err
 		}
-		if o.QueuedByCaller, err = callerBacklogs(ctx, tx, ""); err != nil {
+		if o.QueuedByCaller, err = callerBacklogs(ctx, tx); err != nil {
 			return err
 		}
 		if o.Workers, err = s.workers(ctx, tx); err != nil {
@@ -100,24 +104,29 @@ func (s *Store) Overview(ctx context.Context) (Overview, error) {
 	return o, err
 }
 
-func backlogs(ctx context.Context, tx *sql.Tx) (map[api.Target]Backlog, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT target, count(*), min(queued_at) FROM jobs WHERE status = 'queued' GROUP BY target`)
+func backlog(ctx context.Context, tx *sql.Tx) (Backlog, error) {
+	var b Backlog
+	var oldest sql.NullInt64
+	err := tx.QueryRowContext(ctx, `SELECT count(*), min(queued_at) FROM jobs WHERE status = 'queued'`).Scan(&b.Count, &oldest)
+	b.Oldest = fromNanos(oldest)
+	return b, err
+}
+
+func callerBacklogs(ctx context.Context, tx *sql.Tx) ([]CallerBacklog, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT caller, count(*) FROM jobs WHERE status = 'queued' GROUP BY caller ORDER BY caller`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	queued := map[api.Target]Backlog{}
+	var waiting []CallerBacklog
 	for rows.Next() {
-		var target api.Target
-		var b Backlog
-		var oldest sql.NullInt64
-		if err := rows.Scan(&target, &b.Count, &oldest); err != nil {
+		var b CallerBacklog
+		if err := rows.Scan(&b.Caller, &b.Count); err != nil {
 			return nil, err
 		}
-		b.Oldest = fromNanos(oldest)
-		queued[target] = b
+		waiting = append(waiting, b)
 	}
-	return queued, rows.Err()
+	return waiting, rows.Err()
 }
 
 // Filter 의 빈 값은 전체.
@@ -174,7 +183,7 @@ func (s *Store) Callers(ctx context.Context) ([]api.Caller, error) {
 
 func summaries(ctx context.Context, tx *sql.Tx, clause string, args ...any) ([]JobSummary, error) {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id, caller, target, model, status, attempts, reason, created_at, queued_at, finished_at FROM jobs `+clause, args...)
+		`SELECT id, caller, model, status, attempts, reason, created_at, queued_at, finished_at FROM jobs `+clause, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +192,7 @@ func summaries(ctx context.Context, tx *sql.Tx, clause string, args ...any) ([]J
 	for rows.Next() {
 		var j JobSummary
 		var created, queued, finished sql.NullInt64
-		if err := rows.Scan(&j.ID, &j.Caller, &j.Target, &j.Model, &j.Status, &j.Attempts, &j.Reason, &created, &queued, &finished); err != nil {
+		if err := rows.Scan(&j.ID, &j.Caller, &j.Model, &j.Status, &j.Attempts, &j.Reason, &created, &queued, &finished); err != nil {
 			return nil, err
 		}
 		j.CreatedAt, j.QueuedAt, j.FinishedAt = fromNanos(created), fromNanos(queued), fromNanos(finished)
@@ -211,7 +220,7 @@ func (s *Store) Detail(ctx context.Context, id string) (JobDetail, error) {
 			Scan(&d.Request.System, &d.Request.Prompt, &schema, &d.Request.Stream, &expires, &result, &structured); err != nil {
 			return err
 		}
-		d.Request.Target, d.Request.Model, d.Request.JSONSchema = d.Target, d.Model, schema
+		d.Request.Model, d.Request.JSONSchema = d.Model, schema
 		d.ExpiresAt, d.StructuredOutput = fromNanos(expires), structured
 		if result.Valid {
 			d.Result = &result.String
@@ -246,11 +255,12 @@ func (s *Store) Cancel(ctx context.Context, id string) (api.Caller, error) {
 }
 
 // Retry 는 failed 작업만 같은 ID 의 queued 로 전이. 시도 이력은 유지.
+// 모델이 없는 작업은 옛 버전에서 이전한 것이라 워커로 보내지 않음.
 func (s *Store) Retry(ctx context.Context, id string) (api.Caller, error) {
 	return s.change(ctx, id, func(now time.Time) (string, []any) {
 		return `UPDATE jobs SET status = 'queued', attempts = 0, reason = '', result = NULL, structured_output = NULL,
 				finished_at = NULL, queued_at = ?, expires_at = ?
-			WHERE id = ? AND status = 'failed'`,
+			WHERE id = ? AND status = 'failed' AND model != ''`,
 			[]any{now.UnixNano(), now.Add(s.opts.TTL).UnixNano(), id}
 	})
 }

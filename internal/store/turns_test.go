@@ -26,10 +26,10 @@ func (q *queue) open() {
 
 type op func(*queue)
 
-func add(caller api.Caller, target api.Target, names ...string) op {
+func add(caller api.Caller, names ...string) op {
 	return func(q *queue) {
 		for _, name := range names {
-			if _, err := q.s.Create(context.Background(), caller, api.JobRequest{Target: target, Prompt: name}, ""); err != nil {
+			if _, err := q.s.Create(context.Background(), caller, api.JobRequest{Prompt: name}, ""); err != nil {
 				q.t.Fatal(err)
 			}
 		}
@@ -46,16 +46,16 @@ func addStream(caller api.Caller, names ...string) op {
 	}
 }
 
-// take 는 target 의 stream 이 아닌 작업의 배정 순서. "" 은 배정할 작업 없음.
-func take(target api.Target, names ...string) op { return takeKind(target, false, names...) }
+// take 는 stream 이 아닌 작업의 배정 순서. "" 은 배정할 작업 없음.
+func take(names ...string) op { return takeKind(false, names...) }
 
-func takeStream(names ...string) op { return takeKind(api.TargetWorker, true, names...) }
+func takeStream(names ...string) op { return takeKind(true, names...) }
 
-func takeKind(target api.Target, stream bool, names ...string) op {
+func takeKind(stream bool, names ...string) op {
 	return func(q *queue) {
 		q.t.Helper()
 		for _, want := range names {
-			claim, _, err := q.s.Claim(context.Background(), target, stream, "", "")
+			claim, _, err := q.s.Claim(context.Background(), stream, "")
 			if err != nil {
 				q.t.Fatal(err)
 			}
@@ -70,24 +70,6 @@ func takeKind(target api.Target, stream bool, names ...string) op {
 			if got != want {
 				q.t.Fatalf("claimed %q, want %q", got, want)
 			}
-		}
-	}
-}
-
-// takeFrom 은 호출자를 지정한 배정.
-func takeFrom(caller api.Caller, name string) op {
-	return func(q *queue) {
-		q.t.Helper()
-		claim, _, err := q.s.Claim(context.Background(), api.TargetWorker, false, caller, "")
-		if err != nil {
-			q.t.Fatal(err)
-		}
-		got := ""
-		if claim != nil {
-			got = claim.Request.Prompt
-		}
-		if got != name {
-			q.t.Fatalf("claimed %q from %s, want %q", got, caller, name)
 		}
 	}
 }
@@ -107,55 +89,40 @@ func restart(q *queue) {
 }
 
 func TestClaimTakesTurnsAmongCallers(t *testing.T) {
-	const w, sess = api.TargetWorker, api.TargetSession
 	many := []string{"b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10", "b11", "b12", "b13", "b14", "b15",
 		"b16", "b17", "b18", "b19", "b20", "b21", "b22", "b23", "b24", "b25", "b26", "b27", "b28", "b29", "b30"}
 	tests := []struct {
 		name string
 		ops  []op
 	}{
-		{"호출자가 하나면 등록 순서", []op{add(blog, w, "b1", "b2", "b3"), take(w, "b1", "b2", "b3", "")}},
+		{"호출자가 하나면 등록 순서", []op{add(blog, "b1", "b2", "b3"), take("b1", "b2", "b3", "")}},
 		{"한 곳이 30건을 먼저 넣어도 다른 곳의 1건은 두 번째", []op{
-			add(blog, w, many...), add(report, w, "r1"), take(w, "b1", "r1", "b2", "b3"),
+			add(blog, many...), add(report, "r1"), take("b1", "r1", "b2", "b3"),
 		}},
 		{"마지막 배정이 가장 오래된 호출자가 다음", []op{
-			add("c", w, "c1", "c2"), add(blog, w, "b1", "b2"), add(report, w, "r1", "r2"),
-			take(w, "c1", "b1", "r1", "c2", "b2", "r2"),
+			add("c", "c1", "c2"), add(blog, "b1", "b2"), add(report, "r1", "r2"),
+			take("c1", "b1", "r1", "c2", "b2", "r2"),
 		}},
 		{"배정받은 적 없는 호출자는 더 늦게 등록해도 먼저", []op{
-			add(blog, w, "b1", "b2"), take(w, "b1"), add(report, w, "r1"), take(w, "r1", "b2"),
+			add(blog, "b1", "b2"), take("b1"), add(report, "r1"), take("r1", "b2"),
 		}},
 		{"작업 반납으로 돌아온 작업은 다른 호출자 다음, 자기 호출자의 첫 번째", []op{
-			add(blog, w, "b1", "b2"), add(report, w, "r1"), take(w, "b1"), giveBack("b1", api.WorkerError),
-			take(w, "r1", "b1", "b2"),
+			add(blog, "b1", "b2"), add(report, "r1"), take("b1"), giveBack("b1", api.WorkerError),
+			take("r1", "b1", "b2"),
 		}},
 		{"일시 오류로 재시도하는 작업도 같은 규칙", []op{
-			add(blog, w, "b1", "b2"), add(report, w, "r1", "r2"), take(w, "b1", "r1"), giveBack("b1", api.TransientError),
-			take(w, "b1", "r2", "b2"),
-		}},
-		{"호출자를 지정하면 그 호출자의 작업만, 없으면 빈손", []op{
-			add(blog, w, "b1"), add(report, w, "r1", "r2"), takeFrom(report, "r1"), takeFrom("c", ""),
-		}},
-		{"지정한 배정도 차례에 반영", []op{
-			add(blog, w, "b1"), add(report, w, "r1", "r2"), takeFrom(report, "r1"), take(w, "b1", "r2"),
-		}},
-		{"worker 배정은 session 의 차례를 바꾸지 않음", []op{
-			add(blog, w, "bw"), add(blog, sess, "bs"), add(report, sess, "rs"),
-			take(w, "bw"), take(sess, "bs", "rs"),
-		}},
-		{"session 의 차례는 session 배정만으로 결정", []op{
-			add(blog, sess, "bs1"), take(sess, "bs1"), add(blog, w, "bw"), add(report, w, "rw"), take(w, "bw", "rw"),
-			add(blog, sess, "bs2"), add(report, sess, "rs"), take(sess, "rs", "bs2"),
+			add(blog, "b1", "b2"), add(report, "r1", "r2"), take("b1", "r1"), giveBack("b1", api.TransientError),
+			take("b1", "r2", "b2"),
 		}},
 		{"stream 작업과 나머지는 서로 가져가지 않음", []op{
-			add(blog, w, "b1"), addStream(blog, "s1"), take(w, "b1", ""), takeStream("s1", ""),
+			add(blog, "b1"), addStream(blog, "s1"), take("b1", ""), takeStream("s1", ""),
 		}},
 		{"stream 의 차례는 stream 배정만으로 결정", []op{
-			add(blog, w, "b1", "b2"), take(w, "b1"), addStream(blog, "bs1", "bs2"), addStream(report, "rs1"),
-			takeStream("bs1", "rs1", "bs2"), add(report, w, "r1"), take(w, "r1", "b2"),
+			add(blog, "b1", "b2"), take("b1"), addStream(blog, "bs1", "bs2"), addStream(report, "rs1"),
+			takeStream("bs1", "rs1", "bs2"), add(report, "r1"), take("r1", "b2"),
 		}},
 		{"서버를 다시 시작해도 차례 유지", []op{
-			add(blog, w, "b1", "b2"), add(report, w, "r1"), take(w, "b1"), restart, take(w, "r1", "b2"),
+			add(blog, "b1", "b2"), add(report, "r1"), take("b1"), restart, take("r1", "b2"),
 		}},
 	}
 	for _, tt := range tests {

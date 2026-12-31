@@ -1,7 +1,6 @@
 package admin
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -80,7 +79,7 @@ func (h *harness) job(status api.Status, req api.JobRequest, result, reason stri
 	if status == api.Queued {
 		return id
 	}
-	claim, _, err := h.st.Claim(ctx, cmp.Or(req.Target, api.TargetWorker), req.Stream, "", "w1")
+	claim, _, err := h.st.Claim(ctx, req.Stream, "w1")
 	if err != nil || claim.ID != id {
 		h.t.Fatalf("claim: %v %v", claim, err)
 	}
@@ -296,19 +295,21 @@ func TestOperatorActions(t *testing.T) {
 		want   api.Status
 		notice string
 		button bool
+		req    api.JobRequest
 	}{
-		{"대기 작업 취소", api.Queued, "cancel", api.Failed, "canceled", true},
-		{"실행 중 작업은 취소 불가", api.Running, "cancel", api.Running, "changed", false},
-		{"성공한 작업은 취소 불가", api.Succeeded, "cancel", api.Succeeded, "changed", false},
-		{"실패 작업 다시 실행", api.Failed, "retry", api.Queued, "retried", true},
-		{"대기 작업은 다시 실행 불가", api.Queued, "retry", api.Queued, "changed", false},
-		{"성공한 작업은 다시 실행 불가", api.Succeeded, "retry", api.Succeeded, "changed", false},
+		{"대기 작업 취소", api.Queued, "cancel", api.Failed, "canceled", true, request},
+		{"실행 중 작업은 취소 불가", api.Running, "cancel", api.Running, "changed", false, request},
+		{"성공한 작업은 취소 불가", api.Succeeded, "cancel", api.Succeeded, "changed", false, request},
+		{"실패 작업 다시 실행", api.Failed, "retry", api.Queued, "retried", true, request},
+		{"대기 작업은 다시 실행 불가", api.Queued, "retry", api.Queued, "changed", false, request},
+		{"성공한 작업은 다시 실행 불가", api.Succeeded, "retry", api.Succeeded, "changed", false, request},
+		{"모델 없는 옛 작업은 다시 실행 불가", api.Failed, "retry", api.Failed, "changed", false, api.JobRequest{Prompt: "p"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newHarness(t)
 			h.login()
-			id := h.job(tt.status, request, "r", "why")
+			id := h.job(tt.status, tt.req, "r", "why")
 			path := "/jobs/" + id + "/" + tt.action
 			if got := strings.Contains(h.do("GET", "/jobs/"+id, nil).Body.String(), path); got != tt.button {
 				t.Errorf("button shown = %v", got)
@@ -448,43 +449,6 @@ func TestSecurityHeaders(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := w.Header().Get(tt.header); !strings.Contains(got, tt.want) {
 				t.Errorf("%s = %q", tt.header, got)
-			}
-		})
-	}
-}
-
-func TestTargetIsShown(t *testing.T) {
-	session := api.JobRequest{Target: api.TargetSession, Prompt: "p"}
-	tests := []struct {
-		name   string
-		req    api.JobRequest
-		status api.Status
-		path   string
-		want   []string
-		absent []string
-	}{
-		{"목록의 세션 대상", session, api.Queued, "/jobs", []string{`data-label="대상" class="nowrap">세션<`}, nil},
-		{"목록의 워커 대상", request, api.Queued, "/jobs", []string{`data-label="대상" class="nowrap">워커<`}, nil},
-		{"세션 작업의 상세에는 모델 없음", session, api.Queued, "/jobs/{id}", []string{"<dt>대상</dt><dd>세션</dd>"}, []string{"<dt>모델</dt>"}},
-		{"세션 작업의 시도 이력은 세션이 처리", session, api.Succeeded, "/jobs/{id}", []string{`data-label="워커">세션<`}, []string{"알 수 없음"}},
-		{"개요의 세션 대기는 워커 대기와 별도", session, api.Queued, "/", []string{"세션 대기 작업 1개", "<p>대기 작업 없음</p>"}, nil},
-		{"세션 대기가 없으면 워커 대기만", request, api.Queued, "/", []string{"<p>대기 작업 1개"}, []string{"세션 대기"}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			h := newHarness(t)
-			h.login()
-			id := h.job(tt.status, tt.req, "r", "")
-			body := h.do("GET", strings.ReplaceAll(tt.path, "{id}", id), nil).Body.String()
-			for _, want := range tt.want {
-				if !strings.Contains(body, want) {
-					t.Errorf("missing %q\n%s", want, body)
-				}
-			}
-			for _, absent := range tt.absent {
-				if strings.Contains(body, absent) {
-					t.Errorf("unexpected %q", absent)
-				}
 			}
 		})
 	}

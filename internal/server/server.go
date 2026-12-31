@@ -1,9 +1,8 @@
-// Package server 는 호출자 API 와 워커 API. 작업 세션도 워커 API 를 사용.
+// Package server 는 호출자 API 와 워커 API.
 package server
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -157,7 +156,7 @@ func (s *server) create(w http.ResponseWriter, r *http.Request, caller api.Calle
 		s.fail(w, err)
 		return
 	}
-	s.log.Info("job accepted", "job", id, "caller", caller, "target", cmp.Or(req.Target, api.TargetWorker), "model", req.Model, "stream", req.Stream)
+	s.log.Info("job accepted", "job", id, "caller", caller, "model", req.Model, "stream", req.Stream)
 	if req.Stream {
 		s.follow(w, r, caller, id)
 		return
@@ -166,22 +165,9 @@ func (s *server) create(w http.ResponseWriter, r *http.Request, caller api.Calle
 }
 
 func invalid(req api.JobRequest, key string) string {
-	switch req.Target {
-	case "", api.TargetWorker:
-		if req.Model == "" || len(req.Model) > 200 || strings.ContainsFunc(req.Model, unicode.IsControl) {
-			return "model is required, at most 200 bytes, without control characters"
-		}
-	case api.TargetSession:
-		if req.Stream {
-			return "target session does not support stream"
-		}
-		if req.Model != "" || req.System != "" || len(req.JSONSchema) > 0 {
-			return "target session accepts prompt only: model, system and json_schema cannot be honored by an already running session"
-		}
-	default:
-		return "target must be worker or session"
-	}
 	switch {
+	case req.Model == "" || len(req.Model) > 200 || strings.ContainsFunc(req.Model, unicode.IsControl):
+		return "model is required, at most 200 bytes, without control characters"
 	case strings.TrimSpace(req.Prompt) == "":
 		return "prompt is required"
 	case len(req.JSONSchema) > maxSchema:
@@ -209,12 +195,6 @@ func (s *server) get(w http.ResponseWriter, r *http.Request, caller api.Caller) 
 }
 
 func (s *server) claim(w http.ResponseWriter, r *http.Request) {
-	target := api.Target(cmp.Or(r.URL.Query().Get("target"), string(api.TargetWorker)))
-	if target != api.TargetWorker && target != api.TargetSession {
-		writeError(w, http.StatusBadRequest, "target must be worker or session")
-		return
-	}
-	only := api.Caller(r.URL.Query().Get("caller"))
 	stream := r.URL.Query().Get("stream") == "true"
 	var claim *api.Claim
 	var state store.State
@@ -224,7 +204,7 @@ func (s *server) claim(w http.ResponseWriter, r *http.Request) {
 			return true, nil
 		}
 		var err error
-		claim, state, err = s.store.Claim(r.Context(), target, stream, only, r.Header.Get(api.WorkerHeader))
+		claim, state, err = s.store.Claim(r.Context(), stream, r.Header.Get(api.WorkerHeader))
 		return claim != nil, err
 	})
 	if err != nil {
@@ -232,21 +212,10 @@ func (s *server) claim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if claim == nil {
-		var waiting []api.CallerBacklog
-		if only != "" {
-			if waiting, err = s.store.Waiting(r.Context(), target, stream); err != nil {
-				s.fail(w, err)
-				return
-			}
-		}
-		if len(waiting) == 0 {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		writeJSON(w, http.StatusOK, api.ClaimMiss{Waiting: waiting})
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	s.log.Info("job claimed", "job", claim.ID, "caller", state.Caller, "target", state.Target, "model", state.Model, "stream", stream, "attempts", state.Attempts)
+	s.log.Info("job claimed", "job", claim.ID, "caller", state.Caller, "model", state.Model, "stream", stream, "attempts", state.Attempts)
 	writeJSON(w, http.StatusOK, claim)
 }
 
@@ -280,7 +249,7 @@ func (s *server) finish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.relay.finish(id, req.LeaseToken)
-	s.log.Info("job finished", "job", id, "caller", state.Caller, "target", state.Target, "model", state.Model, "outcome", req.Outcome.Kind,
+	s.log.Info("job finished", "job", id, "caller", state.Caller, "model", state.Model, "outcome", req.Outcome.Kind,
 		"status", state.Status, "attempts", state.Attempts)
 	w.WriteHeader(http.StatusNoContent)
 }
