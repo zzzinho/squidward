@@ -33,7 +33,7 @@ type Runner struct {
 	Path string
 }
 
-func (r Runner) Run(ctx context.Context, req api.JobRequest) llm.Result {
+func (r Runner) Run(ctx context.Context, req api.JobRequest, chunk func(string)) llm.Result {
 	dir, err := os.MkdirTemp("", "squidward-*")
 	if err != nil {
 		return llm.Result{Verdict: llm.Unavailable, Reason: "임시 디렉터리 생성 실패: " + err.Error()}
@@ -52,10 +52,13 @@ func (r Runner) Run(ctx context.Context, req api.JobRequest) llm.Result {
 
 	args := []string{
 		"-p", "--safe-mode", "--restricted", "--tools", "", "--strict-mcp-config",
-		"--no-session-persistence", "--output-format", "json",
+		"--no-session-persistence", "--output-format", "stream-json", "--verbose",
 		"--settings=" + denyReads,
 		"--model=" + req.Model,
 		"--system-prompt-file=" + systemFile,
+	}
+	if req.Stream {
+		args = append(args, "--include-partial-messages")
 	}
 	if len(req.JSONSchema) > 0 {
 		args = append(args, "--json-schema="+string(req.JSONSchema))
@@ -66,7 +69,8 @@ func (r Runner) Run(ctx context.Context, req api.JobRequest) llm.Result {
 		prompt = "\n" + prompt
 	}
 
-	stdout, stderr, err := r.exec(ctx, cwd, strings.NewReader(prompt), args...)
+	out := &events{chunk: chunk}
+	stderr, err := r.exec(ctx, cwd, strings.NewReader(prompt), out, args...)
 	if err != nil && ctx.Err() != nil {
 		return llm.Result{Verdict: llm.Transient, Reason: "실행 시간 상한 초과 또는 중단"}
 	}
@@ -75,7 +79,7 @@ func (r Runner) Run(ctx context.Context, req api.JobRequest) llm.Result {
 		return llm.Result{Verdict: llm.Unavailable, Reason: "claude 실행 실패: " + err.Error()}
 	}
 
-	result, needsAuthCheck := classify(stdout, stderr, len(req.JSONSchema) > 0)
+	result, needsAuthCheck := classify(out.finish(), stderr, len(req.JSONSchema) > 0)
 	if needsAuthCheck {
 		// 확인 자체의 실패는 로그아웃으로 보지 않음.
 		if in, err := r.loggedIn(ctx, cwd); err == nil && !in {
@@ -94,7 +98,7 @@ func (r Runner) LoggedIn(ctx context.Context) (bool, error) {
 func (r Runner) loggedIn(ctx context.Context, cwd string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	_, _, err := r.exec(ctx, cwd, nil, "auth", "status")
+	_, err := r.exec(ctx, cwd, nil, io.Discard, "auth", "status")
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
 		return false, nil
@@ -109,10 +113,10 @@ func (r Runner) Describe(ctx context.Context) llm.Info {
 	defer cancel()
 	var info llm.Info
 	cwd := os.TempDir()
-	if out, _, err := r.exec(ctx, cwd, nil, "--version"); err == nil {
+	if out, err := r.output(ctx, cwd, "--version"); err == nil {
 		info.Version, _, _ = strings.Cut(strings.TrimSpace(string(out)), "\n")
 	}
-	if out, _, err := r.exec(ctx, cwd, nil, "auth", "status"); err == nil {
+	if out, err := r.output(ctx, cwd, "auth", "status"); err == nil {
 		var status struct {
 			LoginExpiresAt string `json:"loginExpiresAt"`
 		}
@@ -127,7 +131,13 @@ func (r Runner) Describe(ctx context.Context) llm.Info {
 
 type startError struct{ error }
 
-func (r Runner) exec(ctx context.Context, cwd string, stdin io.Reader, args ...string) (stdout, stderr []byte, err error) {
+func (r Runner) output(ctx context.Context, cwd string, args ...string) ([]byte, error) {
+	out := &capped{max: maxOutput}
+	_, err := r.exec(ctx, cwd, nil, out, args...)
+	return out.buf.Bytes(), err
+}
+
+func (r Runner) exec(ctx context.Context, cwd string, stdin io.Reader, stdout io.Writer, args ...string) (stderr []byte, err error) {
 	cmd := exec.CommandContext(ctx, r.Path, args...)
 	cmd.Dir = cwd
 	cmd.Stdin = stdin
@@ -137,17 +147,17 @@ func (r Runner) exec(ctx context.Context, cwd string, stdin io.Reader, args ...s
 			cmd.Env = append(cmd.Env, name+"="+v)
 		}
 	}
-	out, errOut := &capped{max: maxOutput}, &capped{max: 64 << 10}
-	cmd.Stdout, cmd.Stderr = out, errOut
+	errOut := &capped{max: 64 << 10}
+	cmd.Stdout, cmd.Stderr = stdout, errOut
 	// claude 가 띄운 프로세스까지 함께 끝내기 위한 프로세스 그룹.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Start(); err != nil {
-		return nil, nil, &startError{err}
+		return nil, &startError{err}
 	}
 	err = cmd.Wait()
-	return out.buf.Bytes(), errOut.buf.Bytes(), err
+	return errOut.buf.Bytes(), err
 }
 
 // capped 는 상한을 넘는 출력을 버림.
@@ -175,29 +185,73 @@ type message struct {
 	} `json:"usage"`
 }
 
-// parseOutput 은 결과 객체 하나와 메시지 배열을 모두 허용. 사용자 설정의 verbose 가 켜져 있으면 배열.
-func parseOutput(stdout []byte) (message, bool) {
-	var messages []message
-	if err := json.Unmarshal(stdout, &messages); err != nil {
-		var single message
-		if err := json.Unmarshal(stdout, &single); err != nil {
-			return message{}, false
+// events 는 stream-json 출력을 줄 단위로 해석. 조각은 chunk 로 넘기고 마지막 result 만 보관.
+// 출력 전체는 긴 답변에서 상한을 넘으므로 모으지 않음.
+type events struct {
+	chunk  func(string)
+	line   []byte
+	tooBig bool
+	result *message
+}
+
+func (e *events) Write(p []byte) (int, error) {
+	n := len(p)
+	for {
+		part, rest, ended := bytes.Cut(p, []byte("\n"))
+		// 상한을 넘는 줄은 잘라서 해석할 수 없어 통째로 버림.
+		if e.tooBig = e.tooBig || len(e.line)+len(part) > maxOutput; e.tooBig {
+			e.line = nil
+		} else {
+			e.line = append(e.line, part...)
 		}
-		messages = []message{single}
+		if !ended {
+			return n, nil
+		}
+		e.read()
+		p = rest
 	}
-	for i := len(messages) - 1; i >= 0; i-- {
-		if messages[i].Type == "result" {
-			return messages[i], true
+}
+
+// finish 는 개행 없이 끝난 마지막 줄까지 읽고 result 를 반환. 없으면 nil.
+func (e *events) finish() *message {
+	e.read()
+	return e.result
+}
+
+func (e *events) read() {
+	line := e.line
+	e.line, e.tooBig = e.line[:0], false
+	var head struct {
+		Type  string `json:"type"`
+		Event struct {
+			Type  string `json:"type"`
+			Delta struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"delta"`
+		} `json:"event"`
+	}
+	if json.Unmarshal(line, &head) != nil {
+		return
+	}
+	switch head.Type {
+	case "result":
+		var m message
+		if json.Unmarshal(line, &m) == nil {
+			e.result = &m
+		}
+	case "stream_event":
+		d := head.Event.Delta
+		if e.chunk != nil && head.Event.Type == "content_block_delta" && d.Type == "text_delta" && d.Text != "" {
+			e.chunk(d.Text)
 		}
 	}
-	return message{}, false
 }
 
 // classify 의 needsAuthCheck 는 상태 코드 없는 오류라 로그인 확인이 필요하다는 표시.
 // subtype 은 오류에서도 "success" 라 판정에 쓰지 않음.
-func classify(stdout, stderr []byte, wantSchema bool) (result llm.Result, needsAuthCheck bool) {
-	m, ok := parseOutput(stdout)
-	if !ok {
+func classify(m *message, stderr []byte, wantSchema bool) (result llm.Result, needsAuthCheck bool) {
+	if m == nil {
 		if bytes.Contains(stderr, []byte("--json-schema is not a valid JSON Schema")) {
 			return llm.Result{Verdict: llm.TaskFailed, Reason: "json_schema 가 올바른 JSON Schema 가 아님"}, false
 		}

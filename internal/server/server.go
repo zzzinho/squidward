@@ -39,17 +39,19 @@ type Config struct {
 type server struct {
 	store *store.Store
 	log   *slog.Logger
+	relay *relay
 }
 
 func New(st *store.Store, cfg Config, log *slog.Logger) (http.Handler, error) {
 	if cfg.WorkerToken == "" {
 		return nil, errors.New("a worker token is required")
 	}
-	s := &server{store: st, log: log}
+	s := &server{store: st, log: log, relay: newRelay(st)}
 	mux := http.NewServeMux()
 	caller, worker := s.requireCaller, requireToken(cfg.WorkerToken)
 	mux.Handle("POST /v1/jobs", caller(s.create))
 	mux.Handle("GET /v1/jobs/{id}", caller(s.get))
+	mux.Handle("GET /v1/jobs/{id}/stream", caller(s.stream))
 	// seen 을 거치지 않아 워커 목록에 흔적이 없는 접속·토큰 확인용.
 	mux.Handle("GET /v1/worker/ping", worker(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -57,6 +59,8 @@ func New(st *store.Store, cfg Config, log *slog.Logger) (http.Handler, error) {
 	mux.Handle("POST /v1/worker/status", worker(s.status))
 	mux.Handle("POST /v1/worker/claim", worker(s.seen(s.claim)))
 	mux.Handle("POST /v1/worker/jobs/{id}/heartbeat", worker(s.seen(s.heartbeat)))
+	// 조각마다 DB 쓰기가 생기지 않도록 seen 을 거치지 않음.
+	mux.Handle("POST /v1/worker/jobs/{id}/chunk", worker(s.chunk))
 	mux.Handle("POST /v1/worker/jobs/{id}/finish", worker(s.seen(s.finish)))
 	return mux, nil
 }
@@ -153,7 +157,11 @@ func (s *server) create(w http.ResponseWriter, r *http.Request, caller api.Calle
 		s.fail(w, err)
 		return
 	}
-	s.log.Info("job accepted", "job", id, "caller", caller, "target", cmp.Or(req.Target, api.TargetWorker), "model", req.Model)
+	s.log.Info("job accepted", "job", id, "caller", caller, "target", cmp.Or(req.Target, api.TargetWorker), "model", req.Model, "stream", req.Stream)
+	if req.Stream {
+		s.follow(w, r, caller, id)
+		return
+	}
 	writeJSON(w, http.StatusAccepted, api.Created{ID: id})
 }
 
@@ -164,6 +172,9 @@ func invalid(req api.JobRequest, key string) string {
 			return "model is required, at most 200 bytes, without control characters"
 		}
 	case api.TargetSession:
+		if req.Stream {
+			return "target session does not support stream"
+		}
 		if req.Model != "" || req.System != "" || len(req.JSONSchema) > 0 {
 			return "target session accepts prompt only: model, system and json_schema cannot be honored by an already running session"
 		}
@@ -204,6 +215,7 @@ func (s *server) claim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	only := api.Caller(r.URL.Query().Get("caller"))
+	stream := r.URL.Query().Get("stream") == "true"
 	var claim *api.Claim
 	var state store.State
 	err := poll(r, func() (bool, error) {
@@ -212,7 +224,7 @@ func (s *server) claim(w http.ResponseWriter, r *http.Request) {
 			return true, nil
 		}
 		var err error
-		claim, state, err = s.store.Claim(r.Context(), target, only, r.Header.Get(api.WorkerHeader))
+		claim, state, err = s.store.Claim(r.Context(), target, stream, only, r.Header.Get(api.WorkerHeader))
 		return claim != nil, err
 	})
 	if err != nil {
@@ -222,7 +234,7 @@ func (s *server) claim(w http.ResponseWriter, r *http.Request) {
 	if claim == nil {
 		var waiting []api.CallerBacklog
 		if only != "" {
-			if waiting, err = s.store.Waiting(r.Context(), target); err != nil {
+			if waiting, err = s.store.Waiting(r.Context(), target, stream); err != nil {
 				s.fail(w, err)
 				return
 			}
@@ -234,7 +246,7 @@ func (s *server) claim(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, api.ClaimMiss{Waiting: waiting})
 		return
 	}
-	s.log.Info("job claimed", "job", claim.ID, "caller", state.Caller, "target", state.Target, "model", state.Model, "attempts", state.Attempts)
+	s.log.Info("job claimed", "job", claim.ID, "caller", state.Caller, "target", state.Target, "model", state.Model, "stream", stream, "attempts", state.Attempts)
 	writeJSON(w, http.StatusOK, claim)
 }
 
@@ -267,6 +279,7 @@ func (s *server) finish(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	s.relay.finish(id, req.LeaseToken)
 	s.log.Info("job finished", "job", id, "caller", state.Caller, "target", state.Target, "model", state.Model, "outcome", req.Outcome.Kind,
 		"status", state.Status, "attempts", state.Attempts)
 	w.WriteHeader(http.StatusNoContent)
@@ -297,6 +310,8 @@ func (s *server) fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, store.ErrKeyConflict), errors.Is(err, store.ErrLeaseLost):
 		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, errResultTooLarge):
+		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
 	case errors.Is(err, context.Canceled):
 		writeError(w, http.StatusServiceUnavailable, "request canceled")
 	default:

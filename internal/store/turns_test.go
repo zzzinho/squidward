@@ -36,12 +36,26 @@ func add(caller api.Caller, target api.Target, names ...string) op {
 	}
 }
 
-// take 는 target 의 배정 순서. "" 은 배정할 작업 없음.
-func take(target api.Target, names ...string) op {
+func addStream(caller api.Caller, names ...string) op {
+	return func(q *queue) {
+		for _, name := range names {
+			if _, err := q.s.Create(context.Background(), caller, api.JobRequest{Stream: true, Prompt: name}, ""); err != nil {
+				q.t.Fatal(err)
+			}
+		}
+	}
+}
+
+// take 는 target 의 stream 이 아닌 작업의 배정 순서. "" 은 배정할 작업 없음.
+func take(target api.Target, names ...string) op { return takeKind(target, false, names...) }
+
+func takeStream(names ...string) op { return takeKind(api.TargetWorker, true, names...) }
+
+func takeKind(target api.Target, stream bool, names ...string) op {
 	return func(q *queue) {
 		q.t.Helper()
 		for _, want := range names {
-			claim, _, err := q.s.Claim(context.Background(), target, "", "")
+			claim, _, err := q.s.Claim(context.Background(), target, stream, "", "")
 			if err != nil {
 				q.t.Fatal(err)
 			}
@@ -49,6 +63,9 @@ func take(target api.Target, names ...string) op {
 			if claim != nil {
 				got = claim.Request.Prompt
 				q.claims[got] = claim
+				if claim.Request.Stream != stream {
+					q.t.Fatalf("claim of %q: stream = %v", got, claim.Request.Stream)
+				}
 			}
 			if got != want {
 				q.t.Fatalf("claimed %q, want %q", got, want)
@@ -61,7 +78,7 @@ func take(target api.Target, names ...string) op {
 func takeFrom(caller api.Caller, name string) op {
 	return func(q *queue) {
 		q.t.Helper()
-		claim, _, err := q.s.Claim(context.Background(), api.TargetWorker, caller, "")
+		claim, _, err := q.s.Claim(context.Background(), api.TargetWorker, false, caller, "")
 		if err != nil {
 			q.t.Fatal(err)
 		}
@@ -129,6 +146,13 @@ func TestClaimTakesTurnsAmongCallers(t *testing.T) {
 		{"session 의 차례는 session 배정만으로 결정", []op{
 			add(blog, sess, "bs1"), take(sess, "bs1"), add(blog, w, "bw"), add(report, w, "rw"), take(w, "bw", "rw"),
 			add(blog, sess, "bs2"), add(report, sess, "rs"), take(sess, "rs", "bs2"),
+		}},
+		{"stream 작업과 나머지는 서로 가져가지 않음", []op{
+			add(blog, w, "b1"), addStream(blog, "s1"), take(w, "b1", ""), takeStream("s1", ""),
+		}},
+		{"stream 의 차례는 stream 배정만으로 결정", []op{
+			add(blog, w, "b1", "b2"), take(w, "b1"), addStream(blog, "bs1", "bs2"), addStream(report, "rs1"),
+			takeStream("bs1", "rs1", "bs2"), add(report, w, "r1"), take(w, "r1", "b2"),
 		}},
 		{"서버를 다시 시작해도 차례 유지", []op{
 			add(blog, w, "b1", "b2"), add(report, w, "r1"), take(w, "b1"), restart, take(w, "r1", "b2"),

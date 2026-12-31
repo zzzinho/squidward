@@ -60,6 +60,8 @@ func TestEvaluate(t *testing.T) {
 			headline: "워커의 마지막 서버 요청 실패", fixes: []string{"squidward worker logs"}},
 		{name: "한도 초과로 휴식", change: func(f *facts) { f.state.State, f.state.Until = api.Resting, now.Add(time.Minute) },
 			headline: "휴식 중, 12:01 까지"},
+		{name: "남은 작업을 실행하는 중에도 휴식 이유 표시", change: func(f *facts) { f.state.State, f.state.Until = api.Busy, now.Add(time.Minute) },
+			headline: "휴식 중, 12:01 까지"},
 		{name: "저장한 설정이 미반영이면 주의", change: func(f *facts) { f.state.ConfigRevision = "old" },
 			ok: true, headline: "일할 수 있음", warning: "미반영", fixes: []string{"squidward worker start"}},
 		{name: "서비스 관리자가 없으면 run 안내", change: func(f *facts) { f.alive, f.state, f.service = false, nil, nil },

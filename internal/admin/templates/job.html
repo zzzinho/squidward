@@ -6,6 +6,7 @@
 {{if .Job.Reason}}<dt>이유</dt><dd class="reason">{{.Job.Reason}}</dd>{{end}}
 <dt>호출자</dt><dd class="reason">{{.Job.Caller}}</dd>
 <dt>대상</dt><dd>{{.Job.Target}}</dd>
+<dt>처리 방식</dt><dd>{{if .Stream}}스트리밍{{else}}비동기{{end}}</dd>
 {{if .Job.Model}}<dt>모델</dt><dd class="reason">{{.Job.Model}}</dd>{{end}}
 <dt>등록</dt><dd>{{template "time" .Job.Created}}</dd>
 {{if .Job.Finished.Exact}}<dt>종료</dt><dd>{{template "time" .Job.Finished}}</dd>{{end}}

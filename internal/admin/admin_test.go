@@ -80,7 +80,7 @@ func (h *harness) job(status api.Status, req api.JobRequest, result, reason stri
 	if status == api.Queued {
 		return id
 	}
-	claim, _, err := h.st.Claim(ctx, cmp.Or(req.Target, api.TargetWorker), "", "w1")
+	claim, _, err := h.st.Claim(ctx, cmp.Or(req.Target, api.TargetWorker), req.Stream, "", "w1")
 	if err != nil || claim.ID != id {
 		h.t.Fatalf("claim: %v %v", claim, err)
 	}
@@ -534,6 +534,27 @@ func TestCallerIsShown(t *testing.T) {
 				if strings.Contains(body, absent) {
 					t.Errorf("unexpected %q", absent)
 				}
+			}
+		})
+	}
+}
+
+func TestStreamModeIsShown(t *testing.T) {
+	tests := []struct {
+		name string
+		req  api.JobRequest
+		want string
+	}{
+		{"stream 작업은 스트리밍", api.JobRequest{Model: "m", Prompt: "p", Stream: true}, "<dd>스트리밍</dd>"},
+		{"그 밖의 작업은 비동기", request, "<dd>비동기</dd>"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.login()
+			id := h.job(api.Queued, tt.req, "", "")
+			if body := h.do("GET", "/jobs/"+id, nil).Body.String(); !strings.Contains(body, "<dt>처리 방식</dt>"+tt.want) {
+				t.Errorf("missing %q:\n%s", tt.want, body)
 			}
 		})
 	}

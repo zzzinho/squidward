@@ -207,8 +207,8 @@ func (s *Store) Detail(ctx context.Context, id string) (JobDetail, error) {
 		var result sql.NullString
 		var schema, structured []byte
 		if err := tx.QueryRowContext(ctx,
-			`SELECT system, prompt, json_schema, expires_at, result, structured_output FROM jobs WHERE id = ?`, id).
-			Scan(&d.Request.System, &d.Request.Prompt, &schema, &expires, &result, &structured); err != nil {
+			`SELECT system, prompt, json_schema, stream, expires_at, result, structured_output FROM jobs WHERE id = ?`, id).
+			Scan(&d.Request.System, &d.Request.Prompt, &schema, &d.Request.Stream, &expires, &result, &structured); err != nil {
 			return err
 		}
 		d.Request.Target, d.Request.Model, d.Request.JSONSchema = d.Target, d.Model, schema

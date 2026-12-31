@@ -314,6 +314,7 @@ type attemptRow struct {
 type detailPage struct {
 	Job                       jobRow
 	Notice                    string
+	Stream                    bool
 	Expires                   stamp
 	Request, Response         []block
 	History                   []attemptRow
@@ -325,6 +326,7 @@ func detailOf(d store.JobDetail, now time.Time) detailPage {
 	all := bodies(d)
 	p := detailPage{
 		Job:       jobOf(d.JobSummary, now),
+		Stream:    d.Request.Stream,
 		Request:   blocksOf(all, "system", "prompt", "json_schema"),
 		Response:  blocksOf(all, "result", "structured_output"),
 		CanCancel: d.Status == api.Queued,

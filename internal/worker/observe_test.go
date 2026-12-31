@@ -43,7 +43,7 @@ func TestObserve(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			srv := httptest.NewServer(handler)
+			srv := httptest.NewServer(withoutStreamJobs(handler))
 			defer srv.Close()
 			id, err := st.Create(context.Background(), "blog", api.JobRequest{Model: "m", Prompt: "p"}, "")
 			if err != nil {

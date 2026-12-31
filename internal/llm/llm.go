@@ -38,7 +38,9 @@ type Info struct {
 }
 
 // Runner 의 Run 은 ctx 가 끝나면 실행을 중단하고 반환.
+// chunk 가 nil 이 아니면 답변 글의 조각을 만드는 대로 전달. 호출은 겹치지 않고 반환 전에 끝남.
+// chunk 가 막히면 실행부의 출력 읽기도 막힘.
 type Runner interface {
-	Run(ctx context.Context, req api.JobRequest) Result
+	Run(ctx context.Context, req api.JobRequest, chunk func(text string)) Result
 	Describe(ctx context.Context) Info
 }
