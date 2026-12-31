@@ -505,13 +505,13 @@ func TestCallerIsShown(t *testing.T) {
 		want   []string
 		absent []string
 	}{
-		{"목록의 호출자", "/jobs?caller=blog", []string{`data-label="호출자">blog<`}, []string{`data-label="호출자">report<`}},
+		{"목록의 호출자", "/jobs?caller=blog", []string{`<b>blog</b>`}, []string{`<b>report</b>`}},
 		{"상세의 호출자", "/jobs/" + blogJob, []string{`<dt>호출자</dt><dd class="reason">blog</dd>`}, nil},
 		{"호출자 거르기는 상태 링크와 다음 쪽에도 유지", "/jobs?status=queued&caller=report", []string{
 			`href="/jobs?caller=report&amp;status=failed"`, `href="/jobs?caller=report&amp;page=2&amp;status=queued"`, `href="/jobs?status=queued"`,
 		}, []string{"blog-model"}},
 		{"호출자와 상태를 함께 거름", "/jobs?status=failed&caller=blog", []string{"해당하는 작업 없음"}, nil},
-		{"모르는 호출자는 전체", "/jobs?caller=nobody", []string{`data-label="호출자">report<`}, []string{"nobody"}},
+		{"모르는 호출자는 전체", "/jobs?caller=nobody", []string{`<b>report</b>`}, []string{"nobody"}},
 		{"개요의 호출자별 대기 수", "/", []string{
 			`href="/jobs?caller=blog&amp;status=queued">blog <b>1</b>`, fmt.Sprintf("report <b>%d</b>", store.PageSize+1),
 		}, nil},
@@ -549,6 +549,51 @@ func TestStreamModeIsShown(t *testing.T) {
 			id := h.job(api.Queued, tt.req, "", "")
 			if body := h.do("GET", "/jobs/"+id, nil).Body.String(); !strings.Contains(body, "<dt>처리 방식</dt>"+tt.want) {
 				t.Errorf("missing %q:\n%s", tt.want, body)
+			}
+		})
+	}
+}
+
+func TestJobListShowsInputAndOutput(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	h.job(api.Succeeded, api.JobRequest{Model: "m", Prompt: "첫 줄\n\n  둘째   줄"}, "답\t한 줄", "")
+	h.job(api.Failed, api.JobRequest{Model: "m", Prompt: strings.Repeat("긴", store.PreviewRunes+10)}, "", "why-failed")
+	for range store.PageSize + 1 {
+		h.job(api.Queued, api.JobRequest{Model: "m", Prompt: "bulk & more"}, "", "")
+	}
+	tests := []struct {
+		name   string
+		path   string
+		want   []string
+		absent []string
+	}{
+		{"줄바꿈과 연속 공백은 한 칸", "/jobs?status=succeeded", []string{"<div>첫 줄 둘째 줄</div>", "<div>답 한 줄</div>"}, nil},
+		{"긴 입력은 줄임표, 실패 작업은 출력 대신 이유", "/jobs?status=failed",
+			[]string{strings.Repeat("긴", store.PreviewRunes) + "…</div>", "<div>why-failed</div>"}, []string{"<dt>출력</dt>"}},
+		{"개요의 최근 실패에도 입력 표시", "/", []string{"긴긴", "<div>why-failed</div>"}, nil},
+		{"검색 결과만 표시하고 자동 갱신 안 함", "/jobs?q=%EB%91%98%EC%A7%B8", []string{"첫 줄 둘째 줄", `value="둘째"`}, []string{"why-failed", "data-refresh"}},
+		{"빈 검색어는 전체 목록과 자동 갱신", "/jobs?q=+", []string{"bulk", "data-refresh"}, []string{"검색 지우기"}},
+		{"검색어는 거르기 링크와 다음 쪽에 유지하고 지우기에서만 제외", "/jobs?status=queued&caller=blog&q=%26", []string{
+			`href="/jobs?caller=blog&amp;page=2&amp;q=%26&amp;status=queued"`, `href="/jobs?caller=blog&amp;q=%26&amp;status=failed"`,
+			`href="/jobs?q=%26&amp;status=queued"`, `<a href="/jobs?caller=blog&amp;status=queued">검색 지우기</a>`,
+			`name="status" value="queued"`, `name="caller" value="blog"`,
+		}, nil},
+		{"결과 없음 안내", "/jobs?status=failed&q=zzz", []string{"“zzz” 가 들어 있는 작업 없음", "선택한 상태와 호출자 안에서만"}, nil},
+		{"검색어는 이스케이프", "/jobs?q=%22%3E%3Cscript%3E", []string{"&lt;script&gt;"}, []string{`"><script>`}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := h.do("GET", tt.path, nil).Body.String()
+			for _, want := range tt.want {
+				if !strings.Contains(body, want) {
+					t.Errorf("missing %q\n%s", want, body)
+				}
+			}
+			for _, absent := range tt.absent {
+				if strings.Contains(body, absent) {
+					t.Errorf("unexpected %q", absent)
+				}
 			}
 		})
 	}

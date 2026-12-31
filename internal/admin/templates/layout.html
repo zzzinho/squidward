@@ -32,21 +32,25 @@
 {{define "time"}}{{if .Exact}}<time datetime="{{.ISO}}" title="{{.Exact}}">{{.Relative}}</time>{{else}}<span class="muted">-</span>{{end}}{{end}}
 
 {{define "jobtable"}}
-<table class="stack jobs">
-<thead><tr><th>ID</th><th>상태</th><th>모델</th><th>호출자</th><th class="num">차감</th><th>등록</th><th class="num" title="등록 또는 다시 실행부터 종료까지">걸린 시간</th><th>실패 이유</th></tr></thead>
-<tbody>
+<ul class="jobs">
 {{range .}}
-<tr data-key="{{.ID}}">
-<td data-label="ID"><a class="id" href="/jobs/{{.ID}}">{{.ID}}</a></td>
-<td data-label="상태"><span class="status {{.Status}}">{{.Label}}</span></td>
-<td data-label="모델">{{.Model}}</td>
-<td data-label="호출자">{{.Caller}}</td>
-<td data-label="차감" class="num">{{.Attempts}}</td>
-<td data-label="등록" class="nowrap">{{template "time" .Created}}</td>
-<td data-label="걸린 시간" class="num nowrap">{{.Elapsed}}</td>
-<td data-label="실패 이유" class="reason">{{if eq .Status "failed"}}{{.Reason}}{{end}}</td>
-</tr>
+<li data-key="{{.ID}}">
+<p class="meta">
+<span class="status {{.Status}}">{{.Label}}</span>
+<b>{{.Caller}}</b>
+<span>{{.Model}}</span>
+<span>{{template "time" .Created}}</span>
+<span title="등록 또는 다시 실행부터 종료까지">{{.Elapsed}}</span>
+{{if or .InputTokens .OutputTokens}}<span>토큰 {{.InputTokens}} → {{.OutputTokens}}</span>{{end}}
+{{if .Attempts}}<span>차감 {{.Attempts}}</span>{{end}}
+<a class="id" href="/jobs/{{.ID}}">{{.ID}}</a>
+</p>
+<dl class="io">
+<dt>입력</dt><dd><div>{{.Input}}</div></dd>
+{{if .Output}}<dt>출력</dt><dd><div>{{.Output}}</div></dd>{{end}}
+{{if eq .Status "failed"}}<dt>실패</dt><dd class="bad"><div>{{.Reason}}</div></dd>{{end}}
+</dl>
+</li>
 {{end}}
-</tbody>
-</table>
+</ul>
 {{end}}

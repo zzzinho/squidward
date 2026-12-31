@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -17,9 +18,11 @@ const LeaseExpired api.OutcomeKind = "lease_expired"
 const (
 	PageSize    = 50
 	recentLimit = 10
+	// PreviewRunes 는 목록에 싣는 입력과 출력의 앞부분 글자 수.
+	PreviewRunes = 300
 )
 
-// JobSummary 는 본문을 뺀 작업 정보. 진행 중인 작업의 FinishedAt 은 빈 값.
+// JobSummary 는 목록에 쓰는 작업 정보. 진행 중인 작업의 FinishedAt 은 빈 값.
 type JobSummary struct {
 	ID       string
 	Caller   api.Caller
@@ -29,6 +32,10 @@ type JobSummary struct {
 	Reason   string
 	// QueuedAt 은 등록 또는 마지막 다시 실행 시각.
 	CreatedAt, QueuedAt, FinishedAt time.Time
+	// Input 과 Output 은 본문의 앞부분. 잘렸는지 알 수 있도록 PreviewRunes 보다 한 글자 많게까지.
+	Input, Output string
+	// InputTokens 와 OutputTokens 는 모든 시도의 합.
+	InputTokens, OutputTokens int
 }
 
 // Attempt 는 시도 하나. 실행 중인 시도의 Kind 와 EndedAt 은 빈 값.
@@ -99,7 +106,7 @@ func (s *Store) Overview(ctx context.Context) (Overview, error) {
 		if o.Workers, err = s.workers(ctx, tx); err != nil {
 			return err
 		}
-		o.RecentFailed, err = summaries(ctx, tx, `WHERE status = 'failed' ORDER BY finished_at DESC, rowid DESC LIMIT ?`, recentLimit)
+		o.RecentFailed, err = summaries(ctx, tx, `WHERE status = 'failed'`, `finished_at DESC, rowid DESC`, recentLimit, 0)
 		return err
 	})
 	return o, err
@@ -134,7 +141,16 @@ func callerBacklogs(ctx context.Context, tx *sql.Tx) ([]CallerBacklog, error) {
 type Filter struct {
 	Status api.Status
 	Caller api.Caller
+	// Query 는 system, prompt, result, structured_output 에서 찾는 부분 문자열. 영문 대소문자 무시.
+	Query string
 }
+
+// structuredText 는 structured_output 의 글자. 워커의 보고를 JSON 으로 옮길 때 <, >, & 가 \u 표기로 바뀌므로 되돌림.
+const structuredText = `replace(replace(replace(CAST(structured_output AS TEXT), '\u003c', '<'), '\u003e', '>'), '\u0026', '&')`
+
+const matches = `(system LIKE ? ESCAPE '\' OR prompt LIKE ? ESCAPE '\' OR result LIKE ? ESCAPE '\' OR ` + structuredText + ` LIKE ? ESCAPE '\')`
+
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
 // List 는 최신순 한 쪽. page 는 1부터. more 는 다음 쪽 존재 여부.
 func (s *Store) List(ctx context.Context, f Filter, page int) (jobs []JobSummary, more bool, err error) {
@@ -147,12 +163,16 @@ func (s *Store) List(ctx context.Context, f Filter, page int) (jobs []JobSummary
 		if f.Caller != "" {
 			conditions, args = append(conditions, "caller = ?"), append(args, f.Caller)
 		}
+		if f.Query != "" {
+			pattern := "%" + likeEscaper.Replace(f.Query) + "%"
+			conditions, args = append(conditions, matches), append(args, pattern, pattern, pattern, pattern)
+		}
 		where := ""
 		if len(conditions) > 0 {
-			where = "WHERE " + strings.Join(conditions, " AND ") + " "
+			where = "WHERE " + strings.Join(conditions, " AND ")
 		}
 		args = append(args, PageSize+1, (max(page, 1)-1)*PageSize)
-		jobs, err = summaries(ctx, tx, where+`ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`, args...)
+		jobs, err = summaries(ctx, tx, where, `created_at DESC, rowid DESC`, args...)
 		return err
 	})
 	if len(jobs) > PageSize {
@@ -182,9 +202,19 @@ func (s *Store) Callers(ctx context.Context) ([]api.Caller, error) {
 	return callers, err
 }
 
-func summaries(ctx context.Context, tx *sql.Tx, clause string, args ...any) ([]JobSummary, error) {
-	rows, err := tx.QueryContext(ctx,
-		`SELECT id, caller, model, status, attempts, reason, created_at, queued_at, finished_at FROM jobs `+clause, args...)
+// summaryColumns 는 본문을 SQL 에서 잘라 읽음. 본문 전체를 메모리로 옮기지 않기 위함.
+var summaryColumns = fmt.Sprintf(`id, caller, model, status, attempts, reason, created_at, queued_at, finished_at,
+	substr(ltrim(prompt, %[1]s), 1, %[2]d),
+	COALESCE(substr(ltrim(COALESCE(NULLIF(result, ''), %[3]s), %[1]s), 1, %[2]d), ''),
+	(SELECT COALESCE(sum(input_tokens), 0) FROM attempts WHERE job_id = jobs.id),
+	(SELECT COALESCE(sum(output_tokens), 0) FROM attempts WHERE job_id = jobs.id)`,
+	`' ' || char(9, 10, 13)`, PreviewRunes+1, structuredText)
+
+// summaries 의 args 는 where 의 값 뒤에 개수와 건너뛸 수.
+// 행을 먼저 고른 뒤 열을 읽음. 정렬 전에 모든 행의 본문을 읽는 일을 막기 위함.
+func summaries(ctx context.Context, tx *sql.Tx, where, order string, args ...any) ([]JobSummary, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT `+summaryColumns+` FROM jobs
+		WHERE rowid IN (SELECT rowid FROM jobs `+where+` ORDER BY `+order+` LIMIT ? OFFSET ?) ORDER BY `+order, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +223,8 @@ func summaries(ctx context.Context, tx *sql.Tx, clause string, args ...any) ([]J
 	for rows.Next() {
 		var j JobSummary
 		var created, queued, finished sql.NullInt64
-		if err := rows.Scan(&j.ID, &j.Caller, &j.Model, &j.Status, &j.Attempts, &j.Reason, &created, &queued, &finished); err != nil {
+		if err := rows.Scan(&j.ID, &j.Caller, &j.Model, &j.Status, &j.Attempts, &j.Reason, &created, &queued, &finished,
+			&j.Input, &j.Output, &j.InputTokens, &j.OutputTokens); err != nil {
 			return nil, err
 		}
 		j.CreatedAt, j.QueuedAt, j.FinishedAt = fromNanos(created), fromNanos(queued), fromNanos(finished)
@@ -205,7 +236,7 @@ func summaries(ctx context.Context, tx *sql.Tx, clause string, args ...any) ([]J
 func (s *Store) Detail(ctx context.Context, id string) (JobDetail, error) {
 	var d JobDetail
 	err := s.tx(ctx, func(tx *sql.Tx, _ time.Time) error {
-		jobs, err := summaries(ctx, tx, `WHERE id = ?`, id)
+		jobs, err := summaries(ctx, tx, `WHERE id = ?`, `rowid`, id, 1, 0)
 		if err != nil {
 			return err
 		}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -200,6 +201,103 @@ func TestOpenSchemaVersion(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.Close()
+		})
+	}
+}
+
+// finished 는 지정한 요청의 작업을 만들고 outcome 으로 끝냄.
+func finished(t *testing.T, s *Store, caller api.Caller, req api.JobRequest, outcomes ...api.Outcome) string {
+	t.Helper()
+	id, err := s.Create(context.Background(), caller, req, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range outcomes {
+		c, _, err := s.Claim(context.Background(), false, "")
+		if err != nil || c == nil || c.ID != id {
+			t.Fatalf("claim: %v, %v", c, err)
+		}
+		if _, err := s.Finish(context.Background(), id, c.LeaseToken, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return id
+}
+
+func TestListSearch(t *testing.T) {
+	h := newHarness(t)
+	claim(h)
+	create := func(caller api.Caller, system, prompt string, o api.Outcome) {
+		o.Kind = api.Success
+		finished(t, h.s, caller, api.JobRequest{Model: "m", System: system, Prompt: prompt}, o)
+	}
+	create(blog, "너는 번역기", "Hello World", api.Outcome{Result: "안녕 세상"})
+	create(report, "", "할인율 100% 적용", api.Outcome{Result: "file_name C:\\temp"})
+	// 워커의 보고를 거친 JSON 은 <, >, & 가 \u 표기.
+	create(report, "", "표 요약", api.Outcome{StructuredOutput: []byte(`{"도시":"서울","tag":"\u003cb\u003e \u0026"}`)})
+	tests := []struct {
+		name   string
+		filter Filter
+		count  int
+	}{
+		{"시스템 지시에서 찾음", Filter{Query: "번역"}, 1},
+		{"입력에서 영문 대소문자 없이 찾음", Filter{Query: "hello world"}, 1},
+		{"출력에서 한글을 찾음", Filter{Query: "세상"}, 1},
+		{"structured_output 의 한글을 찾음", Filter{Query: "서울"}, 1},
+		{"structured_output 에 \\u 로 저장된 <, >, & 를 글자로 찾음", Filter{Query: "<b> &"}, 1},
+		{"%는 글자 그대로", Filter{Query: "%"}, 1},
+		{"_는 글자 그대로", Filter{Query: "_"}, 1},
+		{"역슬래시는 글자 그대로", Filter{Query: `C:\temp`}, 1},
+		{"와일드카드로 해석하지 않음", Filter{Query: "Hello%World"}, 0},
+		{"호출자 필터와 함께", Filter{Query: "표", Caller: blog}, 0},
+		{"상태 필터와 함께", Filter{Query: "Hello", Status: api.Failed}, 0},
+		{"일치 없음", Filter{Query: "없는 낱말"}, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			jobs, _, err := h.s.List(context.Background(), tt.filter, 1)
+			if err != nil || len(jobs) != tt.count {
+				t.Errorf("got (%d, %v), want %d", len(jobs), err, tt.count)
+			}
+		})
+	}
+}
+
+func TestListPreview(t *testing.T) {
+	long := strings.Repeat("가", PreviewRunes*2)
+	cut := strings.Repeat("가", PreviewRunes+1)
+	success := func(result, structured string) api.Outcome {
+		return api.Outcome{Kind: api.Success, Result: result, StructuredOutput: []byte(structured), InputTokens: 10, OutputTokens: 2}
+	}
+	retried := api.Outcome{Kind: api.TransientError, InputTokens: 5, OutputTokens: 1}
+	tests := []struct {
+		name                      string
+		prompt                    string
+		outcomes                  []api.Outcome
+		input, output             string
+		inputTokens, outputTokens int
+	}{
+		{"긴 본문은 글자 단위로 앞부분만", long, []api.Outcome{success(long, "")}, cut, cut, 10, 2},
+		{"앞쪽 공백은 건너뜀", " \n\t\r질문", []api.Outcome{success("\n답", "")}, "질문", "답", 10, 2},
+		{"result 가 있으면 structured_output 보다 우선", "p", []api.Outcome{success("r", `{"a":1}`)}, "p", "r", 10, 2},
+		{"result 가 비면 structured_output", "p", []api.Outcome{success("", `{"a":"\u003c"}`)}, "p", `{"a":"<"}`, 10, 2},
+		{"대기 작업은 출력과 토큰 없음", "p", nil, "p", "", 0, 0},
+		{"토큰은 모든 시도의 합", "p", []api.Outcome{retried, success("r", "")}, "p", "r", 15, 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			claim(h)
+			finished(t, h.s, report, api.JobRequest{Model: "m", Prompt: tt.prompt}, tt.outcomes...)
+			jobs, _, err := h.s.List(context.Background(), Filter{Caller: report}, 1)
+			if err != nil || len(jobs) != 1 {
+				t.Fatalf("list: %d, %v", len(jobs), err)
+			}
+			j := jobs[0]
+			if j.Input != tt.input || j.Output != tt.output || j.InputTokens != tt.inputTokens || j.OutputTokens != tt.outputTokens {
+				t.Errorf("got (%q, %q, %d, %d), want (%q, %q, %d, %d)", j.Input, j.Output, j.InputTokens, j.OutputTokens,
+					tt.input, tt.output, tt.inputTokens, tt.outputTokens)
+			}
 		})
 	}
 }
