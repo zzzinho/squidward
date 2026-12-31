@@ -1,0 +1,13 @@
+body { margin: 0; }
+
+/* 휴대폰 폭에서 응답 표와 설명의 표가 화면을 넓히지 않게 함. */
+@media (max-width: 640px) {
+  /* width 0 과 min-width 100% 로 표가 바깥 칸을 넓히지 않고 안에서 가로 스크롤. */
+  .swagger-ui .renderedMarkdown table { display: block; width: 0; min-width: 100%; overflow-x: auto; }
+  .swagger-ui .renderedMarkdown code { overflow-wrap: anywhere; }
+  .swagger-ui .renderedMarkdown table code { overflow-wrap: normal; white-space: nowrap; }
+  .swagger-ui .renderedMarkdown table td { word-break: keep-all; }
+  .swagger-ui .renderedMarkdown table td:last-child { min-width: 9em; }
+  /* 명세에 links 가 없어 항상 빈 열. */
+  .swagger-ui .responses-table .response-col_links { display: none; }
+}

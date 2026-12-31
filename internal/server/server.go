@@ -80,6 +80,7 @@ func New(st *store.Store, cfg Config, log *slog.Logger) (*Server, error) {
 	s.Handler = mux
 	caller, worker := s.requireCaller, requireToken(cfg.WorkerToken)
 	mux.HandleFunc("GET /openapi.json", serveOpenAPI)
+	handleDocs(mux)
 	mux.Handle("POST /v1/jobs", caller(s.create))
 	mux.Handle("GET /v1/jobs/{id}", caller(s.get))
 	mux.Handle("GET /v1/jobs/{id}/stream", caller(s.stream))
