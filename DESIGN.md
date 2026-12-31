@@ -190,7 +190,7 @@ queued ──임대──▶ running ──완료──▶ succeeded
 
 **추가 요금**: 구독 계정에 사용량 크레딧이 켜져 있으면 구독 한도를 넘은 요청이 API 단가로 청구. 확실히 막는 방법은 claude.ai의 Settings > Usage에서 끄는 것이고, 워커의 판정은 보조 장치.
 
-- 판정 재료는 `stream-json`의 `rate_limit_event`. 2.1.358에서 받은 `rate_limit_info`에 `overageStatus: "rejected"`, `overageDisabledReason: "out_of_credits"`, `isUsingOverage: false` 포함 [측정]. `overageEnabled`는 문서의 필드이며 이 버전에서의 수신은 미확인 [문서](https://code.claude.com/docs/en/agent-sdk/typescript)
+- 판정 재료는 `stream-json`의 `rate_limit_event`. 2.1.358에서 받은 `rate_limit_info`에 `overageStatus: "rejected"`, `isUsingOverage: false` 포함. `overageDisabledReason`은 계정에 따라 `"out_of_credits"`나 `"org_level_disabled"`이고, `claude setup-token`의 토큰에서도 같은 이벤트 수신 [측정]. `overageEnabled`는 문서의 필드이며 이 버전에서의 수신은 미확인 [문서](https://code.claude.com/docs/en/agent-sdk/typescript)
 - `isUsingOverage`가 참이면 과금 발생. `overageStatus`가 `allowed`나 `allowed_warning`이거나 `overageEnabled`가 참이면 과금 가능. 둘 다 정지하고 이유의 문구로 구분. 가짜 API가 응답 헤더로 `overage-status: allowed`를 보내면 `claude`가 이 이벤트로 바꿔 전달하고 워커가 정지 [측정]. 실제로 과금되는 계정에서 이 값들이 오는 것은 미확인 [가정]
 - 이벤트가 없으면 알 수 없으므로 계속 처리
 - Fable은 `-p`에서 사용량 크레딧 대상이면 묻지 않고 청구 [문서](https://code.claude.com/docs/en/model-config). 이름에 `fable`이 든 모델, 요금제에 따라 1M 맥락이 크레딧 대상인 `[1m]` 접미사, 계정 설정에 따라 대상이 달라지는 `default` 별칭은 거절. `best`는 v2.1.321부터 `opus`와 같은 모델 [문서](https://code.claude.com/docs/en/model-config). Claude Code 버전을 올릴 때 별칭의 대상 재확인 필요
@@ -274,7 +274,7 @@ claude -p --safe-mode --restricted --tools "" --strict-mcp-config \
 - 중계는 허용 목적지의 호스트 이름만 확인하고 TLS 안의 내용은 보지 않음. API로 나가는 내용의 제한은 아님
 - 작업마다 컨테이너를 만드는 시간. 켜 둔 컨테이너를 재사용할 때보다 첫 조각이 약 0.17초 늦음(가짜 API, 6회 중앙값 1.10초와 0.93초) [측정]. 작업 사이의 분리를 위한 비용
 - 모델에 컨테이너의 작업 경로, Linux 커널 버전, UTC 날짜가 전달됨. 요청의 맥락에 섞이는 문구이지만 LLM 머신의 정보는 아님
-- 실제 토큰으로 처리하는 전 과정은 미확인. 위의 컨테이너 측정은 가짜 API와 가짜 토큰 사용
+- 위의 컨테이너 측정은 가짜 API와 가짜 토큰 사용. `claude setup-token`의 실제 토큰으로도 `scripts/poc.sh` 전체 시나리오 통과 [측정]
 
 ### 3.8 교체 가능한 LLM 실행부
 
@@ -285,6 +285,8 @@ claude -p --safe-mode --restricted --tools "" --strict-mcp-config \
 ### 3.9 배포와 네트워크
 
 **결정**: 서버는 평문 HTTP로 수신하고, TLS는 앞단의 리버스 프록시나 플랫폼 담당. 기본 바인드 주소는 `127.0.0.1`. 특정 플랫폼을 가정하지 않음. API 키와 워커 토큰은 각각 선택이며 둘 다 없으면 시작 거절. API 처리를 쓰는 서버는 Claude API로 나가는 HTTPS 필요.
+
+**서버 이미지**: `Dockerfile`은 서버 전용. 바이너리와 인증 기관 목록만 담고 셸은 없음. 읽기 전용 파일 시스템과 권한 없는 사용자로 실행 가능 [측정]. 워커는 작업마다 Docker 컨테이너를 만들므로 이미지로 제공하지 않음. 컨테이너에 Docker 소켓을 넘기면 LLM 머신의 관리자 권한을 주는 것과 동일.
 
 **이유**: 인증서 관리는 배포 환경마다 다름. 기본값이 로컬 바인드면 TLS 없이 실수로 공개되는 일을 방지.
 
