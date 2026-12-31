@@ -4,7 +4,6 @@ import (
 	"context"
 	"log/slog"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -12,6 +11,7 @@ import (
 	"github.com/zzzinho/squidward/internal/llm"
 	"github.com/zzzinho/squidward/internal/server"
 	"github.com/zzzinho/squidward/internal/store"
+	"github.com/zzzinho/squidward/internal/store/storetest"
 )
 
 func TestObserve(t *testing.T) {
@@ -34,7 +34,7 @@ func TestObserve(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			st, err := store.Open(filepath.Join(t.TempDir(), "jobs.db"), store.Options{Lease: time.Minute, TTL: time.Hour, MaxAttempts: 3})
+			st, err := store.Open(storetest.Source(t), store.Options{Lease: time.Minute, TTL: time.Hour, MaxAttempts: 3})
 			if err != nil {
 				t.Fatal(err)
 			}

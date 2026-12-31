@@ -11,7 +11,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/zzzinho/squidward/internal/api"
-	"github.com/zzzinho/squidward/internal/server"
 	"github.com/zzzinho/squidward/internal/store"
 )
 
@@ -216,7 +215,7 @@ func jobsURL(f store.Filter, page int) string {
 var sourceLabels = map[api.Source]string{api.SourceAPI: "API", api.SourceLocal: "로컬"}
 
 // apiLine 은 API 처리의 현재 상태 한 줄.
-func apiLine(s server.APIState, now time.Time) (text, level string) {
+func apiLine(s store.APIState, now time.Time) (text, level string) {
 	if !s.Configured {
 		return "미설정", ""
 	}
@@ -252,7 +251,8 @@ func waiting(b store.Backlog, now time.Time) string {
 	return fmt.Sprintf("대기 작업 %d개, 가장 오래된 것 %s", b.Count, span(now.Sub(b.Oldest)))
 }
 
-func overviewOf(o store.Overview, upstream server.APIState, now time.Time) overviewPage {
+func overviewOf(o store.Overview, now time.Time) overviewPage {
+	upstream := o.API
 	p := overviewPage{RecentFailed: jobsOf(o.RecentFailed, now)}
 	for _, b := range o.QueuedByCaller {
 		p.Callers = append(p.Callers, callerCount{

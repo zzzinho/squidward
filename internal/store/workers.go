@@ -25,26 +25,30 @@ type Worker struct {
 
 // ReportWorker 는 워커 상태를 저장. 같은 이름의 멈췄거나 끊긴 워커는 재시작 전의 흔적이라 삭제.
 func (s *Store) ReportWorker(ctx context.Context, w api.WorkerStatus) error {
-	return s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
-		name := truncate(w.Name, 200)
+	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
+		name := truncate(clean(w.Name), 200)
+		id := clean(w.ID)
 		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM workers WHERE name = ? AND id <> ? AND (state = ? OR last_seen < ?)`,
-			name, w.ID, api.Stopped, now.Add(-WorkerTimeout).UnixNano()); err != nil {
+			`DELETE FROM workers WHERE name = $1 AND id <> $2 AND (state = $3 OR last_seen < $4)`,
+			name, id, api.Stopped, now.Add(-WorkerTimeout).UnixNano()); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `
-			INSERT OR REPLACE INTO workers (id, name, version, runner_version, login_expires_at, state, state_until, reason, last_seen)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			w.ID, name, truncate(w.Version, 200), truncate(w.RunnerVersion, 200), nanos(w.LoginExpiresAt),
-			w.State, nanos(w.Until), truncate(w.Reason, 500), now.UnixNano())
+			INSERT INTO workers (id, name, version, runner_version, login_expires_at, state, state_until, reason, last_seen)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			ON CONFLICT (id) DO UPDATE SET name = excluded.name, version = excluded.version, runner_version = excluded.runner_version,
+				login_expires_at = excluded.login_expires_at, state = excluded.state, state_until = excluded.state_until,
+				reason = excluded.reason, last_seen = excluded.last_seen`,
+			id, name, truncate(clean(w.Version), 200), truncate(clean(w.RunnerVersion), 200), nanos(w.LoginExpiresAt),
+			w.State, nanos(w.Until), truncate(clean(w.Reason), 500), now.UnixNano())
 		return err
 	})
 }
 
 // Touch 는 워커의 마지막 접속 시각 갱신. 보고한 적 없는 ID 는 무시.
 func (s *Store) Touch(ctx context.Context, id string) error {
-	return s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
-		_, err := tx.ExecContext(ctx, `UPDATE workers SET last_seen = ? WHERE id = ?`, now.UnixNano(), id)
+	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
+		_, err := tx.ExecContext(ctx, `UPDATE workers SET last_seen = $1 WHERE id = $2`, now.UnixNano(), clean(id))
 		return err
 	})
 }

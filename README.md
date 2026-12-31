@@ -34,7 +34,7 @@ flowchart LR
     subgraph server_host["서버: 호출 환경에서 접속 가능한 곳"]
         api["작업 API"]
         ui["관리자 웹 UI<br/>별도 포트"]
-        db[("SQLite<br/>작업 큐와 결과")]
+        db[("SQLite 또는 PostgreSQL<br/>작업 큐와 결과")]
         api --> db
         consumer["API 처리<br/>API 키가 있을 때"]
         ui --> db
@@ -64,7 +64,7 @@ flowchart LR
 
 | 구성 요소 | 역할 |
 |---|---|
-| 서버 | 작업 저장, 워커에 작업 배정, 스트림 중계, 결과 반환. 큐는 SQLite 테이블 |
+| 서버 | 작업 저장, 워커에 작업 배정, 스트림 중계, 결과 반환. 큐는 DB 테이블. 기본은 SQLite 파일, 선택은 PostgreSQL |
 | API 처리 | 서버 안에서 실행. API 키가 있으면 작업을 Claude API로 먼저 처리하고, 크레딧이 떨어지면 워커에 양보([4](#4-api-크레딧-우선-사용-선택)) |
 | 워커 | LLM 머신에서 실행. 서버에서 가져온 작업을 처리. 스트리밍과 비동기 작업을 하나씩 동시에 실행 |
 | 컨테이너 | `claude -p`를 실행하는 곳. 작업마다 새로 만들고 끝나면 삭제. LLM 머신의 폴더, 환경 변수, 계정 정보는 전달하지 않고 도구도 비활성화 |
@@ -98,6 +98,25 @@ export SQUIDWARD_ADMIN_TOKEN=$(openssl rand -hex 32)
 
 기본 주소는 `http://127.0.0.1:8080`. 다른 머신에서 접속하려면 앞단에 TLS 리버스 프록시 필요.
 
+#### DB 고르기
+
+| 설정 | 저장 위치 |
+|---|---|
+| 없음(기본) | `--db`의 SQLite 파일(기본값 `squidward.db`). DB 설치 불필요 |
+| 환경 변수 `SQUIDWARD_DATABASE_URL` | PostgreSQL. `--db`는 무시. 로컬 디스크에 남는 상태 없음 |
+
+```sh
+export SQUIDWARD_DATABASE_URL='postgres://<계정>:<비밀번호>@<호스트>:5432/<DB>?sslmode=verify-full'
+./squidward server
+```
+
+- 값은 `postgres://` 또는 `postgresql://`로 시작하는 URL. 비밀번호가 프로세스 목록에 드러나므로 실행 인자로는 받지 않음
+- 첫 실행에 현재 스키마(`search_path`)에 표를 생성. 그 스키마의 다른 표는 바꾸지 않으며, 이름이 겹치면 아무것도 만들지 않고 종료
+- 다른 DB와 섞지 않으려면 전용 DB나 스키마 사용. 스키마는 미리 만들고 URL에 `search_path=<스키마>` 추가
+- 프로세스마다 연결 2개까지 사용
+- 확인한 버전은 PostgreSQL 16
+- **SQLite 파일의 내용을 PostgreSQL로 옮기는 기능은 없음.** 바꾸면 작업, 결과, API 키를 새로 시작
+
 컨테이너로 실행하는 방법. DB는 `/data`에 저장되므로 볼륨 필요.
 
 ```sh
@@ -110,7 +129,9 @@ docker run -d --name squidward-server --restart unless-stopped \
 - 이미지의 서버는 컨테이너 안의 모든 주소로 수신. 공개 범위는 `-p`로 결정하며, 관리자 UI의 8081은 인터넷에 열지 않기
 - 실행 인자를 바꾸면 기본 인자 전체를 대체. `server --addr=:8080 --admin-addr=:8081 --db=/data/squidward.db` 뒤에 추가
 - 실행 사용자는 UID 65532. 폴더를 직접 연결하면 이 사용자의 쓰기 권한 필요
-- SQLite 파일을 쓰므로 서버는 하나만 실행. 업데이트할 때도 옛 컨테이너를 먼저 정지
+- 작업 API 서버는 하나만 실행. 스트리밍 조각과 API 전환 상태가 서버의 메모리에 있음
+- SQLite 파일을 쓰면 업데이트할 때도 옛 컨테이너를 먼저 정지
+- PostgreSQL을 쓰면 `-e SQUIDWARD_DATABASE_URL` 추가. 볼륨은 불필요
 - 워커는 이미지가 아니라 LLM 머신에서 바이너리로 실행(2)
 
 ### 2. 워커
@@ -164,6 +185,8 @@ claude setup-token
 ### 3. 작업 보내기
 
 먼저 API 키 발급. [관리자 UI](#관리자-웹-ui)(`http://127.0.0.1:8081`)에 `SQUIDWARD_ADMIN_TOKEN` 값으로 로그인한 뒤, **API 키** 메뉴에서 프로그램 이름을 적고 발급. 키는 발급 화면에서 한 번만 표시되므로 키 옆의 복사 버튼으로 바로 보관. 서버 재시작 없이 바로 사용 가능.
+
+요청 본문은 UTF-8이어야 하며, `system`, `prompt`, `Idempotency-Key`에 NUL 문자가 있으면 400. 워커나 API가 낸 결과와 실패 이유의 NUL 문자는 U+FFFD로 바뀜.
 
 #### 스트리밍
 
@@ -278,6 +301,12 @@ Claude 토큰 없이 격리만 확인하는 시험. 가짜 API를 사용하며 D
 SQUIDWARD_DOCKER_TEST=1 go test ./internal/claude
 ```
 
+`go test ./...`의 DB는 SQLite. `SQUIDWARD_TEST_DATABASE_URL`에 PostgreSQL URL을 지정하면 같은 시험이 PostgreSQL에서 실행됨. 시험마다 `sqw_test_`로 시작하는 스키마를 만들고 끝나면 삭제하므로, 스키마를 만들 수 있는 계정 필요.
+
+```sh
+SQUIDWARD_TEST_DATABASE_URL='postgres://<계정>:<비밀번호>@127.0.0.1:5432/<DB>?sslmode=disable' go test ./...
+```
+
 ### 관리자 웹 UI
 
 서버가 API와 다른 포트에서 제공. 기본 주소는 `http://127.0.0.1:8081`, 로그인에는 `SQUIDWARD_ADMIN_TOKEN` 사용.
@@ -292,13 +321,30 @@ SQUIDWARD_DOCKER_TEST=1 go test ./internal/claude
 설정:
 
 - `server --admin-addr <주소>`: 관리자 UI의 주소. 빈 문자열(`--admin-addr=""`)이면 비활성
+- `server --addr ""`: 작업 API 없이 관리자 화면만 실행(아래)
 - 관리자 토큰은 워커 토큰과 다른 값. UI를 켠 상태에서 관리자 토큰이 없으면 서버 실행 불가
 - 화면에 보이는 워커 이름은 `worker setup`에서 지정. 기본값은 hostname
-- 세션은 12시간 뒤 종료. 서버를 다시 시작해도 종료
+- 세션은 12시간 뒤 종료. DB에 저장하므로 서버를 다시 시작해도 유지되며, 관리자 토큰을 바꾸면 모두 무효
+- 개요의 Claude API 상태는 작업 API 서버가 DB에 마지막으로 기록한 값
+
+관리자 화면은 작업 API와 다른 프로세스로 실행 가능. 두 프로세스는 같은 DB를 사용.
+
+```sh
+# 작업 API
+SQUIDWARD_WORKER_TOKEN=... ./squidward server --admin-addr ""
+# 관리자 화면. 워커 토큰과 API 키 불필요
+SQUIDWARD_ADMIN_TOKEN=... ./squidward server --addr ""
+```
+
+- 같은 DB는 같은 `SQUIDWARD_DATABASE_URL`, SQLite라면 같은 머신의 같은 `--db` 파일. 네트워크 파일 시스템의 SQLite 파일 공유는 금지
+- `--ttl`, `--max-attempts`는 두 프로세스에 같은 값 지정. 관리자 화면의 조회와 다시 실행에도 만료와 시도 횟수가 적용됨
+- 관리자 화면만 실행하는 프로세스는 API 처리를 하지 않고, 작업 API 서버가 기록한 API 상태를 바꾸지 않음
+- 워커 토큰을 주면 관리자 토큰과 다른지 확인. 주지 않으면 이 확인은 생략
+- `--addr`과 `--admin-addr`이 모두 비면 실행 불가
 
 서버의 임대 시간(`--lease`)은 워커의 하트비트 간격(`--heartbeat`)보다 길어야 함. 나머지 설정은 `server -h`, `worker run -h`로 확인.
 
-서버를 업그레이드하면 DB 스키마를 자동으로 이전. 이전한 파일은 옛 버전의 서버로 열 수 없음. 대상은 버전 3(API 키를 도입한 버전)부터이며, 더 옛 파일이거나 새 버전이 만든 파일이면 이유를 출력하고 종료. 업그레이드 전 DB 파일 백업 권장. 세션 처리(`squidward mcp`)를 쓰던 버전에서 올리면 끝나지 않은 세션 작업은 실패로 끝나며, 서버를 올리기 전에 Claude Code의 `squidward` MCP 등록과 서브에이전트 파일 삭제 필요. 남아 있으면 옛 세션이 워커의 작업을 가져갈 수 있음.
+서버를 업그레이드하면 SQLite 파일의 스키마를 자동으로 이전. PostgreSQL은 지금 버전의 스키마만 지원. 이전한 파일은 옛 버전의 서버로 열 수 없음. 대상은 버전 3(API 키를 도입한 버전)부터이며, 더 옛 파일이거나 새 버전이 만든 파일이면 이유를 출력하고 종료. 업그레이드 전 DB 파일 백업 권장. 세션 처리(`squidward mcp`)를 쓰던 버전에서 올리면 끝나지 않은 세션 작업은 실패로 끝나며, 서버를 올리기 전에 Claude Code의 `squidward` MCP 등록과 서브에이전트 파일 삭제 필요. 남아 있으면 옛 세션이 워커의 작업을 가져갈 수 있음.
 
 ### 아직 없는 것
 
@@ -321,7 +367,7 @@ SQUIDWARD_DOCKER_TEST=1 go test ./internal/claude
 - **서버 앞단에 TLS 필수.** 서버는 평문 HTTP로 수신. 리버스 프록시 없이 외부에 열면 토큰과 프롬프트가 그대로 노출.
 - **관리자 웹 UI 포트의 인터넷 공개 금지.** 보관 중인 모든 프롬프트와 결과가 보이는 화면. 원격 접속은 SSH 포트 포워딩이나 VPN 사용.
 - **API 처리를 켜면 프롬프트가 서버에서 Anthropic API로 전송.** Anthropic 키는 서버에만 두고 로그와 화면에 남기지 않음.
-- **프롬프트와 결과는 서버 디스크에 평문 저장.** 기본 보관 기간은 완료 후 7일.
+- **프롬프트와 결과는 DB(SQLite 파일 또는 PostgreSQL)에 평문 저장.** 기본 보관 기간은 완료 후 7일.
 - **`claude`는 LLM 머신의 파일과 계정 정보에 접근 불가.** 작업마다 새 컨테이너에서 실행하고 폴더를 연결하지 않음. 그 머신의 다른 서비스와 인터넷에도 접속 불가, 나가는 곳은 Claude API뿐. 컨테이너에 있는 비밀은 Claude 토큰뿐이며, 도구와 파일 읽기를 꺼서 보호.
 - **요청에 담은 내용은 모두 LLM에 전달.** 맥락으로 넣을 문서의 선별은 호출 프로그램의 몫.
 - **회사 망에서는 조직 정책 확인이 먼저.** 프롬프트가 호출 환경 밖으로 나가는 구조.

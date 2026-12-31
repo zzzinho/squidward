@@ -76,11 +76,12 @@ type Overview struct {
 	QueuedByCaller []CallerBacklog
 	Workers        []Worker
 	RecentFailed   []JobSummary
+	API            APIState
 }
 
 func (s *Store) Overview(ctx context.Context) (Overview, error) {
 	o := Overview{Counts: map[api.Status]int{}}
-	err := s.tx(ctx, func(tx *sql.Tx, _ time.Time) error {
+	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx, _ time.Time) error {
 		rows, err := tx.QueryContext(ctx, `SELECT status, count(*) FROM jobs GROUP BY status`)
 		if err != nil {
 			return err
@@ -104,6 +105,9 @@ func (s *Store) Overview(ctx context.Context) (Overview, error) {
 			return err
 		}
 		if o.Workers, err = s.workers(ctx, tx); err != nil {
+			return err
+		}
+		if o.API, err = apiState(ctx, tx); err != nil {
 			return err
 		}
 		o.RecentFailed, err = summaries(ctx, tx, `WHERE status = 'failed'`, `finished_at DESC, rowid DESC`, recentLimit, 0)
@@ -148,24 +152,30 @@ type Filter struct {
 // structuredText 는 structured_output 의 글자. 워커의 보고를 JSON 으로 옮길 때 <, >, & 가 \u 표기로 바뀌므로 되돌림.
 const structuredText = `replace(replace(replace(CAST(structured_output AS TEXT), '\u003c', '<'), '\u003e', '>'), '\u0026', '&')`
 
-const matches = `(system LIKE ? ESCAPE '\' OR prompt LIKE ? ESCAPE '\' OR result LIKE ? ESCAPE '\' OR ` + structuredText + ` LIKE ? ESCAPE '\')`
+// matches 의 {like} 는 dialect 의 연산자, {n} 은 패턴의 자리.
+const matches = `(system {like} {n} ESCAPE '\' OR prompt {like} {n} ESCAPE '\' OR result {like} {n} ESCAPE '\' OR ` + structuredText + ` {like} {n} ESCAPE '\')`
 
 var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
 // List 는 최신순 한 쪽. page 는 1부터. more 는 다음 쪽 존재 여부.
 func (s *Store) List(ctx context.Context, f Filter, page int) (jobs []JobSummary, more bool, err error) {
-	err = s.tx(ctx, func(tx *sql.Tx, _ time.Time) error {
+	err = s.tx(ctx, func(ctx context.Context, tx *sql.Tx, _ time.Time) error {
 		var conditions []string
 		var args []any
+		// bind 는 값을 args 에 더하고 그 자리표시자를 반환.
+		bind := func(value any) string {
+			args = append(args, value)
+			return fmt.Sprintf("$%d", len(args))
+		}
 		if f.Status != "" {
-			conditions, args = append(conditions, "status = ?"), append(args, f.Status)
+			conditions = append(conditions, "status = "+bind(f.Status))
 		}
 		if f.Caller != "" {
-			conditions, args = append(conditions, "caller = ?"), append(args, f.Caller)
+			conditions = append(conditions, "caller = "+bind(api.Caller(clean(string(f.Caller)))))
 		}
 		if f.Query != "" {
-			pattern := "%" + likeEscaper.Replace(f.Query) + "%"
-			conditions, args = append(conditions, matches), append(args, pattern, pattern, pattern, pattern)
+			n := bind("%" + likeEscaper.Replace(clean(f.Query)) + "%")
+			conditions = append(conditions, strings.NewReplacer("{like}", s.dialect.like, "{n}", n).Replace(matches))
 		}
 		where := ""
 		if len(conditions) > 0 {
@@ -184,7 +194,7 @@ func (s *Store) List(ctx context.Context, f Filter, page int) (jobs []JobSummary
 // Callers 는 작업이 남아 있는 호출자. 키를 폐기한 호출자도 포함. 이름순.
 func (s *Store) Callers(ctx context.Context) ([]api.Caller, error) {
 	var callers []api.Caller
-	err := s.tx(ctx, func(tx *sql.Tx, _ time.Time) error {
+	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx, _ time.Time) error {
 		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT caller FROM jobs ORDER BY caller`)
 		if err != nil {
 			return err
@@ -206,15 +216,17 @@ func (s *Store) Callers(ctx context.Context) ([]api.Caller, error) {
 var summaryColumns = fmt.Sprintf(`id, caller, model, status, attempts, reason, created_at, queued_at, finished_at,
 	substr(ltrim(prompt, %[1]s), 1, %[2]d),
 	COALESCE(substr(ltrim(COALESCE(NULLIF(result, ''), %[3]s), %[1]s), 1, %[2]d), ''),
-	(SELECT COALESCE(sum(input_tokens), 0) FROM attempts WHERE job_id = jobs.id),
-	(SELECT COALESCE(sum(output_tokens), 0) FROM attempts WHERE job_id = jobs.id)`,
-	`' ' || char(9, 10, 13)`, PreviewRunes+1, structuredText)
+	(SELECT CAST(COALESCE(sum(input_tokens), 0) AS BIGINT) FROM attempts WHERE job_id = jobs.id),
+	(SELECT CAST(COALESCE(sum(output_tokens), 0) AS BIGINT) FROM attempts WHERE job_id = jobs.id)`,
+	// 공백, 탭, 줄바꿈 문자를 그대로 넣은 SQL 문자열. 문자 코드 함수의 이름은 DB 마다 다름.
+	"' \t\n\r'", PreviewRunes+1, structuredText)
 
 // summaries 의 args 는 where 의 값 뒤에 개수와 건너뛸 수.
 // 행을 먼저 고른 뒤 열을 읽음. 정렬 전에 모든 행의 본문을 읽는 일을 막기 위함.
 func summaries(ctx context.Context, tx *sql.Tx, where, order string, args ...any) ([]JobSummary, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT `+summaryColumns+` FROM jobs
-		WHERE rowid IN (SELECT rowid FROM jobs `+where+` ORDER BY `+order+` LIMIT ? OFFSET ?) ORDER BY `+order, args...)
+		WHERE rowid IN (SELECT rowid FROM jobs `+where+` ORDER BY `+order+
+		fmt.Sprintf(` LIMIT $%d OFFSET $%d) ORDER BY `, len(args)-1, len(args))+order, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -234,9 +246,10 @@ func summaries(ctx context.Context, tx *sql.Tx, where, order string, args ...any
 }
 
 func (s *Store) Detail(ctx context.Context, id string) (JobDetail, error) {
+	id = clean(id)
 	var d JobDetail
-	err := s.tx(ctx, func(tx *sql.Tx, _ time.Time) error {
-		jobs, err := summaries(ctx, tx, `WHERE id = ?`, `rowid`, id, 1, 0)
+	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx, _ time.Time) error {
+		jobs, err := summaries(ctx, tx, `WHERE id = $1`, `rowid`, id, 1, 0)
 		if err != nil {
 			return err
 		}
@@ -248,7 +261,7 @@ func (s *Store) Detail(ctx context.Context, id string) (JobDetail, error) {
 		var result sql.NullString
 		var schema, structured []byte
 		if err := tx.QueryRowContext(ctx,
-			`SELECT system, prompt, json_schema, stream, expires_at, result, structured_output FROM jobs WHERE id = ?`, id).
+			`SELECT system, prompt, json_schema, stream, expires_at, result, structured_output FROM jobs WHERE id = $1`, id).
 			Scan(&d.Request.System, &d.Request.Prompt, &schema, &d.Request.Stream, &expires, &result, &structured); err != nil {
 			return err
 		}
@@ -259,7 +272,7 @@ func (s *Store) Detail(ctx context.Context, id string) (JobDetail, error) {
 		}
 		rows, err := tx.QueryContext(ctx, `
 			SELECT worker_name, started_at, ended_at, kind, reason, input_tokens, output_tokens, source
-			FROM attempts WHERE job_id = ? ORDER BY rowid`, id)
+			FROM attempts WHERE job_id = $1 ORDER BY rowid`, id)
 		if err != nil {
 			return err
 		}
@@ -281,8 +294,8 @@ func (s *Store) Detail(ctx context.Context, id string) (JobDetail, error) {
 // Cancel 은 queued 작업만 failed(canceled) 로 전이. 반환값은 작업의 호출자.
 func (s *Store) Cancel(ctx context.Context, id string) (api.Caller, error) {
 	return s.change(ctx, id, func(now time.Time) (string, []any) {
-		return `UPDATE jobs SET status = 'failed', reason = 'canceled', finished_at = ? WHERE id = ? AND status = 'queued'`,
-			[]any{now.UnixNano(), id}
+		return `UPDATE jobs SET status = 'failed', reason = 'canceled', finished_at = $1 WHERE id = $2 AND status = 'queued'`,
+			[]any{now.UnixNano(), clean(id)}
 	})
 }
 
@@ -291,23 +304,23 @@ func (s *Store) Cancel(ctx context.Context, id string) (api.Caller, error) {
 func (s *Store) Retry(ctx context.Context, id string) (api.Caller, error) {
 	return s.change(ctx, id, func(now time.Time) (string, []any) {
 		return `UPDATE jobs SET status = 'queued', attempts = 0, reason = '', result = NULL, structured_output = NULL,
-				finished_at = NULL, queued_at = ?, expires_at = ?
-			WHERE id = ? AND status = 'failed' AND model != ''`,
-			[]any{now.UnixNano(), now.Add(s.opts.TTL).UnixNano(), id}
+				finished_at = NULL, queued_at = $1, expires_at = $2
+			WHERE id = $3 AND status = 'failed' AND model != ''`,
+			[]any{now.UnixNano(), now.Add(s.opts.TTL).UnixNano(), clean(id)}
 	})
 }
 
 // change 는 갱신된 행이 없는 이유를 ErrNotFound 와 ErrStateChanged 로 구분.
 func (s *Store) change(ctx context.Context, id string, update func(now time.Time) (string, []any)) (api.Caller, error) {
 	var caller api.Caller
-	err := s.tx(ctx, func(tx *sql.Tx, now time.Time) error {
+	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		query, args := update(now)
 		err := tx.QueryRowContext(ctx, query+` RETURNING caller`, args...).Scan(&caller)
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		var one int
-		err = tx.QueryRowContext(ctx, `SELECT 1 FROM jobs WHERE id = ?`, id).Scan(&one)
+		err = tx.QueryRowContext(ctx, `SELECT 1 FROM jobs WHERE id = $1`, clean(id)).Scan(&one)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			return ErrNotFound

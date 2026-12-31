@@ -5,18 +5,8 @@ import (
 	"time"
 
 	"github.com/zzzinho/squidward/internal/llm"
+	"github.com/zzzinho/squidward/internal/store"
 )
-
-// APIState 는 관리자 화면에 보이는 API 처리의 상태.
-type APIState struct {
-	Configured bool
-	// Local 은 크레딧 소진으로 로컬 워커가 처리하는 상태.
-	Local bool
-	// NextCheck 는 Local 에서 다음으로 API 를 시험하는 시각. 지났으면 다음 작업으로 시험.
-	NextCheck time.Time
-	// AuthFailedAt 은 마지막 인증 실패. 이후에 성공한 호출이 있으면 빈 값.
-	AuthFailedAt time.Time
-}
 
 // upstream 은 작업을 API 와 로컬 워커 중 어디에 배정할지의 스위치. 메모리에만 유지.
 //
@@ -110,10 +100,10 @@ func (u *upstream) workersAllowed(stream bool) bool {
 	return u.local && (u.probeClaimed || u.full[stream] || time.Now().Before(u.next))
 }
 
-func (u *upstream) state() APIState {
+func (u *upstream) state() store.APIState {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	s := APIState{Configured: true, Local: u.local, AuthFailedAt: u.authFailedAt}
+	s := store.APIState{Configured: true, Local: u.local, AuthFailedAt: u.authFailedAt}
 	if u.local {
 		s.NextCheck = u.next
 	}

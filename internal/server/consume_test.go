@@ -2,12 +2,12 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -17,9 +17,10 @@ import (
 	fake "github.com/zzzinho/squidward/internal/anthropic/anthropictest"
 	"github.com/zzzinho/squidward/internal/api"
 	"github.com/zzzinho/squidward/internal/store"
+	"github.com/zzzinho/squidward/internal/store/storetest"
 )
 
-const recheck = 300 * time.Millisecond
+const recheck = 3 * time.Second
 
 var (
 	lowCredit = fake.Failure{Status: 400, Type: "invalid_request_error", Message: "Your credit balance is too low to access the Anthropic API."}
@@ -78,14 +79,46 @@ type apiLive struct {
 	*live
 	srvAPI *fakeAPI
 	s      *Server
+	source string
 	stop   func()
+}
+
+// broken 은 fn 이 도는 동안 작업을 읽고 쓰는 DB 접근이 모두 실패하는 상태.
+func (l *apiLive) broken(fn func()) {
+	l.t.Helper()
+	db := openDB(l.t, l.source)
+	rename := func(from, to string) {
+		l.t.Helper()
+		if _, err := db.Exec("ALTER TABLE " + from + " RENAME TO " + to); err != nil {
+			l.t.Fatal(err)
+		}
+	}
+	rename("jobs", "jobs_away")
+	fn()
+	rename("jobs_away", "jobs")
+}
+
+// openDB 는 Store 를 거치지 않는 연결.
+func openDB(t *testing.T, source string) *sql.DB {
+	t.Helper()
+	driver := "pgx"
+	if !strings.Contains(source, "://") {
+		driver, source = "sqlite", source+"?_pragma=busy_timeout(5000)"
+	}
+	db, err := sql.Open(driver, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
 }
 
 func newAPILive(t *testing.T, reply http.HandlerFunc) *apiLive {
 	upstream := &fakeAPI{reply: reply}
 	api := httptest.NewServer(upstream)
 	t.Cleanup(api.Close)
-	st, err := store.Open(filepath.Join(t.TempDir(), "jobs.db"), defaults)
+	source := storetest.Source(t)
+	st, err := store.Open(source, defaults)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +151,7 @@ func newAPILive(t *testing.T, reply http.HandlerFunc) *apiLive {
 		}
 		l.srv.Close()
 	})
-	return &apiLive{live: l, srvAPI: upstream, s: s, stop: stop}
+	return &apiLive{live: l, srvAPI: upstream, s: s, source: source, stop: stop}
 }
 
 // submit 은 저장소에 바로 등록. 스트림 요청의 HTTP 등록은 작업이 끝날 때까지 반환하지 않음.
@@ -177,17 +210,27 @@ func (l *apiLive) finishLocal(c *api.Claim, result string) {
 
 func eventually(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(3 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("timeout: " + what)
 		}
 	}
 }
 
+// apiState 는 관리자 화면이 읽는 API 처리의 상태.
+func (l *apiLive) apiState() store.APIState {
+	l.t.Helper()
+	o, err := l.f.st.Overview(context.Background())
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return o.API
+}
+
 // released 는 로컬로 전환하고 소진된 작업의 반납까지 대기. 전환이 반납보다 먼저.
 func (l *apiLive) released(id string) {
 	l.t.Helper()
-	eventually(l.t, "released", func() bool { return l.s.APIState().Local && l.detail(id).Status == api.Queued })
+	eventually(l.t, "released", func() bool { return l.apiState().Local && l.detail(id).Status == api.Queued })
 }
 
 func TestAPIJob(t *testing.T) {
@@ -223,7 +266,7 @@ func TestAPIJob(t *testing.T) {
 			if string(got) != tt.want || d.Attempts != tt.attempts || l.srvAPI.count() != tt.calls || d.History[0].Source != api.SourceAPI {
 				t.Errorf("got %s, attempts %d, calls %d", got, d.Attempts, l.srvAPI.count())
 			}
-			if l.s.APIState().Local {
+			if l.apiState().Local {
 				t.Error("switched to local")
 			}
 		})
@@ -265,6 +308,84 @@ func TestAPIStream(t *testing.T) {
 		var d api.Delta
 		json.Unmarshal([]byte(data), &d)
 		text += d.Text
+	}
+}
+
+// settle 은 API 의 응답이 서버에 도착해 DB 접근이 실패할 때까지의 여유.
+const settle = 300 * time.Millisecond
+
+func TestAPIStreamKeepsChunks(t *testing.T) {
+	tests := []struct {
+		name string
+		// second 는 둘째 조각을 보내는 send 를 부름.
+		second func(l *apiLive, id string, send func())
+	}{
+		{"전달에 실패한 조각은 다음 조각과 함께 도착", func(l *apiLive, _ string, send func()) {
+			l.broken(func() {
+				send()
+				time.Sleep(settle)
+			})
+		}},
+		{"서버가 조각을 잃으면 처음부터 다시 채움", func(l *apiLive, id string, send func()) {
+			token, _ := l.s.relay.read(id)
+			l.s.relay.finish(id, token)
+			send()
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			next := make(chan string)
+			l := newAPILive(t, func(w http.ResponseWriter, r *http.Request) {
+				fake.Start(w)
+				for {
+					select {
+					case text := <-next:
+						fake.Delta(w, text)
+					case <-r.Context().Done():
+						return
+					}
+				}
+			})
+			id := l.submit(streamJob)
+			have := func(want string) {
+				t.Helper()
+				eventually(t, want, func() bool { _, text := l.s.relay.read(id); return string(text) == want })
+			}
+			next <- "가"
+			have("가")
+			tt.second(l, id, func() { next <- "나" })
+			next <- "다"
+			have("가나다")
+		})
+	}
+}
+
+func TestAPIReportRetried(t *testing.T) {
+	tests := []struct {
+		name  string
+		reply http.HandlerFunc
+		want  string
+	}{
+		{"완료 보고가 실패해도 API 를 다시 부르지 않고 결과 저장", answer("ok"), `{"status":"succeeded","result":"ok","source":"api"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			release := make(chan struct{})
+			l := newAPILive(t, func(w http.ResponseWriter, r *http.Request) {
+				<-release
+				tt.reply(w, r)
+			})
+			id := l.submit(asyncJob)
+			eventually(t, "call", func() bool { return l.srvAPI.count() == 1 })
+			l.broken(func() {
+				close(release)
+				time.Sleep(settle)
+			})
+			got, _ := json.Marshal(l.job(id))
+			if string(got) != tt.want || l.srvAPI.count() != 1 {
+				t.Errorf("got %s, calls %d", got, l.srvAPI.count())
+			}
+		})
 	}
 }
 
@@ -330,7 +451,7 @@ func TestAPIFallbackAndRecovery(t *testing.T) {
 	l.srvAPI.set(answer("api answer"))
 	time.Sleep(recheck)
 	fourth := l.submit(asyncJob)
-	eventually(t, "recovered", func() bool { return !l.s.APIState().Local })
+	eventually(t, "recovered", func() bool { return !l.apiState().Local })
 	if job := l.job(fourth); job.Source != api.SourceAPI || *job.Result != "api answer" {
 		t.Errorf("job %+v", job)
 	}
@@ -393,10 +514,10 @@ func TestAPIFullDoesNotHoldWorkers(t *testing.T) {
 func TestAPIAuthFailureShown(t *testing.T) {
 	l := newAPILive(t, refuse(badKey))
 	l.submit(asyncJob)
-	eventually(t, "auth", func() bool { return !l.s.APIState().AuthFailedAt.IsZero() })
+	eventually(t, "auth", func() bool { return !l.apiState().AuthFailedAt.IsZero() })
 	l.srvAPI.set(answer("ok"))
 	l.submit(asyncJob)
-	eventually(t, "cleared", func() bool { return l.s.APIState().AuthFailedAt.IsZero() })
+	eventually(t, "cleared", func() bool { return l.apiState().AuthFailedAt.IsZero() })
 }
 
 func TestAPIShutdownReleases(t *testing.T) {
@@ -429,7 +550,7 @@ func TestNewConfig(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			st, err := store.Open(filepath.Join(t.TempDir(), "jobs.db"), defaults)
+			st, err := store.Open(storetest.Source(t), defaults)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -455,6 +576,101 @@ func TestNewConfig(t *testing.T) {
 					t.Errorf("token %q: %d, want %d", token, w.Code, want)
 				}
 			}
+		})
+	}
+}
+
+func TestAPIStateIsSaved(t *testing.T) {
+	runner := anthropic.New("sk-test", "http://127.0.0.1:1")
+	old := store.APIState{Configured: true, Local: true}
+	tests := []struct {
+		name string
+		cfg  Config
+		want store.APIState
+	}{
+		{"API 를 처리하는 서버는 시작할 때 사용 중을 기록", Config{API: runner, Concurrency: 1, Recheck: time.Minute}, store.APIState{Configured: true}},
+		{"API 가 없는 서버는 시작할 때 미설정을 기록", Config{WorkerToken: "worker"}, store.APIState{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st, err := store.Open(storetest.Source(t), defaults)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { st.Close() })
+			if err := st.SaveAPIState(context.Background(), old); err != nil {
+				t.Fatal(err)
+			}
+			s, err := New(st, tt.cfg, slog.New(slog.DiscardHandler))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			s.Run(ctx)
+			if o, err := st.Overview(context.Background()); err != nil || o.API != tt.want {
+				t.Errorf("state = %+v, %v, want %+v", o.API, err, tt.want)
+			}
+		})
+	}
+}
+
+// 배포가 겹치면 옛 프로세스가 자기 상태를 나중에 기록할 수 있음.
+func TestAPIStateOverwrittenByAnotherProcess(t *testing.T) {
+	l := newAPILive(t, answer("ok"))
+	l.job(l.submit(asyncJob))
+	if err := l.f.st.SaveAPIState(context.Background(), store.APIState{Configured: true, Local: true}); err != nil {
+		t.Fatal(err)
+	}
+	l.job(l.submit(asyncJob))
+	if got := l.apiState(); got.Local {
+		t.Errorf("state = %+v", got)
+	}
+}
+
+// 상태 기록의 실패는 작업 처리를 막지 않음.
+func TestAPIRunsWithoutSavedState(t *testing.T) {
+	tests := []struct {
+		name  string
+		table string
+	}{
+		{"상태 표가 없어도 작업은 성공", "api_state"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			source := storetest.Source(t)
+			st, err := store.Open(source, defaults)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { st.Close() })
+			if _, err := openDB(t, source).Exec("DROP TABLE " + tt.table); err != nil {
+				t.Fatal(err)
+			}
+			upstream := httptest.NewServer(&fakeAPI{reply: answer("ok")})
+			t.Cleanup(upstream.Close)
+			s, err := New(st, Config{API: anthropic.New("sk-test", upstream.URL), Concurrency: 1, Recheck: time.Minute}, slog.New(slog.DiscardHandler))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			ran := make(chan struct{})
+			go func() {
+				defer close(ran)
+				s.Run(ctx)
+			}()
+			defer func() {
+				cancel()
+				<-ran
+			}()
+			id, err := st.Create(context.Background(), "blog", api.JobRequest{Model: "m", Prompt: "p"}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			eventually(t, "succeeded", func() bool {
+				job, err := st.Get(context.Background(), "blog", id)
+				return err == nil && job.Status == api.Succeeded
+			})
 		})
 	}
 }

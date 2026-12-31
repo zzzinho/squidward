@@ -171,7 +171,7 @@ func seedOld(t *testing.T, path string, version int) {
 	old := schemaV3
 	// 버전 5 는 버전 4 의 파일을 이전해 만듦.
 	seed := version
-	if version == 5 {
+	if version == 5 || version == 6 {
 		seed = 4
 	}
 	if version >= 4 {
@@ -197,7 +197,7 @@ func seedOld(t *testing.T, path string, version int) {
 	} else {
 		exec(`INSERT INTO turns (target, caller, seq) VALUES ('worker', 'blog', 7), ('session', 'report', 9)`)
 	}
-	if version == 5 {
+	if version == 5 || version == 6 {
 		tx, err := db.Begin()
 		if err != nil {
 			t.Fatal(err)
@@ -205,10 +205,15 @@ func seedOld(t *testing.T, path string, version int) {
 		if err := migrateV4(tx, time.Unix(0, 8)); err != nil {
 			t.Fatal(err)
 		}
+		if version == 6 {
+			if err := migrateV5(tx, time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := tx.Commit(); err != nil {
 			t.Fatal(err)
 		}
-		exec(`PRAGMA user_version = 5`)
+		exec(fmt.Sprintf(`PRAGMA user_version = %d`, version))
 	}
 }
 
@@ -248,7 +253,11 @@ func TestMigrate(t *testing.T) {
 		check func(t *testing.T, s *Store)
 	}{
 		{"새로 만든 파일과 같은 스키마", func(t *testing.T, s *Store) {
-			fresh := newHarness(t).s
+			fresh, err := Open(filepath.Join(t.TempDir(), "fresh.db"), Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fresh.Close()
 			if got, want := describe(t, s.db), describe(t, fresh.db); !slices.Equal(got, want) {
 				t.Errorf("migrated:\n%s\nfresh:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 			}
@@ -329,7 +338,7 @@ func TestMigrate(t *testing.T) {
 			}
 		}},
 	}
-	for _, version := range []int{3, 4, 5} {
+	for _, version := range []int{3, 4, 5, 6} {
 		for _, tt := range tests {
 			t.Run(fmt.Sprintf("버전 %d/%s", version, tt.name), func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "jobs.db")
@@ -354,7 +363,7 @@ func TestOpenKeepsUnsupportedFile(t *testing.T) {
 	}{
 		{"버전 1 은 거절", 1, ""},
 		{"버전 2 는 거절", 2, ""},
-		{"새 버전이 만든 파일은 거절", 7, ""},
+		{"새 버전이 만든 파일은 거절", 8, ""},
 		{"버전 3 의 첫 단계가 실패하면 그대로", 3, `CREATE TABLE turns_old (x)`},
 		// target 을 읽는 view 는 마지막 단계의 열 삭제를 실패시킴.
 		{"버전 3 의 마지막 단계가 실패하면 앞 단계까지 취소", 3, `CREATE VIEW targets AS SELECT target FROM jobs`},

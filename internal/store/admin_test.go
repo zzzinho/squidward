@@ -252,6 +252,7 @@ func TestListSearch(t *testing.T) {
 		{"호출자 필터와 함께", Filter{Query: "표", Caller: blog}, 0},
 		{"상태 필터와 함께", Filter{Query: "Hello", Status: api.Failed}, 0},
 		{"일치 없음", Filter{Query: "없는 낱말"}, 0},
+		{"NUL 과 잘못된 UTF-8 이 든 검색어는 오류 없이 일치 없음", Filter{Query: "\x00\xff"}, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -297,6 +298,48 @@ func TestListPreview(t *testing.T) {
 			if j.Input != tt.input || j.Output != tt.output || j.InputTokens != tt.inputTokens || j.OutputTokens != tt.outputTokens {
 				t.Errorf("got (%q, %q, %d, %d), want (%q, %q, %d, %d)", j.Input, j.Output, j.InputTokens, j.OutputTokens,
 					tt.input, tt.output, tt.inputTokens, tt.outputTokens)
+			}
+		})
+	}
+}
+
+func TestSessions(t *testing.T) {
+	const ttl = time.Hour
+	tests := []struct {
+		name  string
+		then  func(t *testing.T, h *harness)
+		found bool
+	}{
+		{"저장한 세션은 만료 시각을 반환", func(*testing.T, *harness) {}, true},
+		{"삭제한 세션은 없음", func(t *testing.T, h *harness) {
+			if err := h.s.DeleteSession(context.Background(), "a"); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"만료된 세션은 다음 로그인에서 삭제", func(t *testing.T, h *harness) {
+			h.now = h.now.Add(ttl)
+			if err := h.s.CreateSession(context.Background(), "b", h.now.Add(ttl)); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"만료 전의 세션은 다른 로그인에도 유지", func(t *testing.T, h *harness) {
+			h.now = h.now.Add(ttl - time.Second)
+			if err := h.s.CreateSession(context.Background(), "b", h.now.Add(ttl)); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			expires := h.now.Add(ttl)
+			if err := h.s.CreateSession(context.Background(), "a", expires); err != nil {
+				t.Fatal(err)
+			}
+			tt.then(t, h)
+			got, err := h.s.SessionExpiry(context.Background(), "a")
+			if err != nil || got.Equal(expires) != tt.found || got.IsZero() == tt.found {
+				t.Errorf("expiry = %v, %v", got, err)
 			}
 		})
 	}

@@ -3,10 +3,12 @@ package admin
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"errors"
 	"html/template"
 	"io"
@@ -16,11 +18,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/zzzinho/squidward/internal/api"
-	"github.com/zzzinho/squidward/internal/server"
 	"github.com/zzzinho/squidward/internal/store"
 )
 
@@ -51,8 +51,6 @@ var notices = map[string]string{
 type Config struct {
 	Token       string
 	WorkerToken string
-	// API 는 API 처리의 상태. nil 이면 미설정.
-	API func() server.APIState
 	// Now 가 nil 이면 time.Now.
 	Now func() time.Time
 }
@@ -61,13 +59,10 @@ type admin struct {
 	store *store.Store
 	log   *slog.Logger
 	token [sha256.Size]byte
-	now   func() time.Time
-	api   func() server.APIState
-	pages map[string]*template.Template
-
-	mu sync.Mutex
-	// sessions 는 세션 ID 의 해시와 만료 시각.
-	sessions map[[sha256.Size]byte]time.Time
+	// sessionKey 는 관리자 토큰. 토큰을 바꾸면 저장한 세션이 모두 무효.
+	sessionKey []byte
+	now        func() time.Time
+	pages      map[string]*template.Template
 }
 
 func New(st *store.Store, cfg Config, log *slog.Logger) (http.Handler, error) {
@@ -80,11 +75,8 @@ func New(st *store.Store, cfg Config, log *slog.Logger) (http.Handler, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	if cfg.API == nil {
-		cfg.API = func() server.APIState { return server.APIState{} }
-	}
-	a := &admin{store: st, log: log, token: sha256.Sum256([]byte(cfg.Token)), now: cfg.Now, api: cfg.API,
-		pages: map[string]*template.Template{}, sessions: map[[sha256.Size]byte]time.Time{}}
+	a := &admin{store: st, log: log, token: sha256.Sum256([]byte(cfg.Token)), sessionKey: []byte(cfg.Token), now: cfg.Now,
+		pages: map[string]*template.Template{}}
 	for _, page := range []string{"login", "overview", "jobs", "job", "keys", "issued"} {
 		t, err := template.ParseFS(files, "templates/layout.html", "templates/"+page+".html")
 		if err != nil {
@@ -124,7 +116,12 @@ func secure(next http.Handler) http.Handler {
 
 func (a *admin) signedIn(next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !a.valid(r) {
+		ok, err := a.valid(r)
+		if err != nil {
+			a.fail(w, err)
+			return
+		}
+		if !ok {
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
 		}
@@ -132,14 +129,20 @@ func (a *admin) signedIn(next http.HandlerFunc) http.Handler {
 	})
 }
 
-func (a *admin) valid(r *http.Request) bool {
+func (a *admin) valid(r *http.Request) (bool, error) {
 	c, err := r.Cookie(sessionCookie)
 	if err != nil {
-		return false
+		return false, nil
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.now().Before(a.sessions[sha256.Sum256([]byte(c.Value))])
+	expires, err := a.store.SessionExpiry(r.Context(), a.sessionHash(c.Value))
+	return a.now().Before(expires), err
+}
+
+// sessionHash 는 저장하는 값. 세션 ID 의 원문은 DB 에 남지 않음.
+func (a *admin) sessionHash(id string) string {
+	mac := hmac.New(sha256.New, a.sessionKey)
+	mac.Write([]byte(id))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 type view struct {
@@ -172,7 +175,12 @@ func (a *admin) fail(w http.ResponseWriter, err error) {
 }
 
 func (a *admin) loginPage(w http.ResponseWriter, r *http.Request) {
-	if a.valid(r) {
+	ok, err := a.valid(r)
+	if err != nil {
+		a.fail(w, err)
+		return
+	}
+	if ok {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
@@ -188,34 +196,33 @@ func (a *admin) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := rand.Text()
-	now := a.now()
-	a.mu.Lock()
-	for key, expiry := range a.sessions {
-		if !now.Before(expiry) {
-			delete(a.sessions, key)
-		}
+	if err := a.store.CreateSession(r.Context(), a.sessionHash(id), a.now().Add(sessionTTL)); err != nil {
+		a.fail(w, err)
+		return
 	}
-	a.sessions[sha256.Sum256([]byte(id))] = now.Add(sessionTTL)
-	a.mu.Unlock()
 	setCookie(w, r, id, int(sessionTTL.Seconds()))
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (a *admin) logout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil {
-		a.mu.Lock()
-		delete(a.sessions, sha256.Sum256([]byte(c.Value)))
-		a.mu.Unlock()
+		// 지우지 못한 세션은 유효하므로 로그아웃했다고 하지 않음.
+		if err := a.store.DeleteSession(r.Context(), a.sessionHash(c.Value)); err != nil {
+			a.fail(w, err)
+			return
+		}
 	}
 	setCookie(w, r, "", -1)
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
 func setCookie(w http.ResponseWriter, r *http.Request, value string, maxAge int) {
+	// 프록시를 여러 번 거치면 X-Forwarded-Proto 가 안쪽 구간의 http 로 덮임. Origin 은 브라우저가 접속한 주소 그대로.
+	https := r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" || strings.HasPrefix(r.Header.Get("Origin"), "https://")
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: value, Path: "/", MaxAge: maxAge,
 		HttpOnly: true, SameSite: http.SameSiteStrictMode,
-		Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
+		Secure: https,
 	})
 }
 
@@ -226,7 +233,7 @@ func (a *admin) overview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.render(w, "overview", http.StatusOK,
-		view{Title: "개요", Nav: "overview", SignedIn: true, Refresh: true, Data: overviewOf(o, a.api(), a.now())})
+		view{Title: "개요", Nav: "overview", SignedIn: true, Refresh: true, Data: overviewOf(o, a.now())})
 }
 
 func (a *admin) jobs(w http.ResponseWriter, r *http.Request) {
