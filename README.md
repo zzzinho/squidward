@@ -186,6 +186,12 @@ claude setup-token
 
 먼저 API 키 발급. [관리자 UI](#관리자-웹-ui)(`http://127.0.0.1:8081`)에 `SQUIDWARD_ADMIN_TOKEN` 값으로 로그인한 뒤, **API 키** 메뉴에서 프로그램 이름을 적고 발급. 키는 발급 화면에서 한 번만 표시되므로 키 옆의 복사 버튼으로 바로 보관. 서버 재시작 없이 바로 사용 가능.
 
+요청과 응답의 형식은 작업 API의 `/openapi.json`에서 OpenAPI 3.1 문서로 제공. API 키 없이 받을 수 있으며, 클라이언트 코드 생성기나 API 도구에 그대로 입력. 문서의 서버 주소는 상대 주소(`/`)라 도구에 따라 서버 주소의 별도 지정 필요.
+
+```sh
+curl -s http://127.0.0.1:8080/openapi.json
+```
+
 요청 본문은 UTF-8이어야 하며, `system`, `prompt`, `Idempotency-Key`에 NUL 문자가 있으면 400. 워커나 API가 낸 결과와 실패 이유의 NUL 문자는 U+FFFD로 바뀜.
 
 #### 스트리밍
