@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/zzzinho/squidward/internal/api"
@@ -38,10 +37,6 @@ func runFlags(fs *flag.FlagSet) *runOptions {
 
 // run 은 워커를 이 프로세스에서 실행.
 func (c *CLI) run(ctx context.Context, o runOptions) error {
-	release, err := acquireLock(c.Paths)
-	if err != nil {
-		return err
-	}
 	var out io.Writer = os.Stderr
 	if o.service {
 		// launchd 가 이어 쓰는 파일이라 시작할 때만 비움.
@@ -52,20 +47,16 @@ func (c *CLI) run(ctx context.Context, o runOptions) error {
 	}
 	log := slog.New(slog.NewTextHandler(out, nil))
 
-	if release != nil {
-		held, _ := readState(c.Paths)
-		switch {
-		case !held.heldForBilling():
-		case o.service:
-			release()
-			log.Warn("추가 요금 때문에 멈춘 상태 유지. squidward worker start 로 다시 시작")
-			return nil
-		default:
-			if ok, err := c.confirmBilling(ctx, held.Reason); !ok {
-				release()
-				return err
-			}
-		}
+	// lock 을 쥐지 못할 추가 워커도 막도록 먼저 확인.
+	if ok, err := c.passBillingStop(ctx, o.service); err != nil && o.service {
+		log.Error("worker not started", "reason", err.Error())
+		return nil
+	} else if !ok {
+		return err
+	}
+	release, err := acquireLock(c.Paths)
+	if err != nil {
+		return err
 	}
 
 	_, exeID, err := c.Executable()
@@ -115,25 +106,6 @@ func (c *CLI) run(ctx context.Context, o runOptions) error {
 	return nil
 }
 
-// confirmBilling 은 추가 요금 때문에 멈춘 워커를 다시 시작할지 터미널의 사람에게 확인. 사람이 없으면
-// 오류라, 서비스 관리자가 되풀이해 실행해도 작업을 가져오지 않음.
-func (c *CLI) confirmBilling(ctx context.Context, reason string) (bool, error) {
-	if !c.Interactive() {
-		return false, fmt.Errorf("추가 요금 때문에 멈춘 상태 유지: %s\n다음: 사용량 크레딧을 끈 뒤 터미널에서 `squidward worker run` 을 실행해 확인", reason)
-	}
-	c.say("추가 요금 때문에 멈춘 워커: %s", reason)
-	answer, err := c.ask(ctx, "사용량 크레딧을 껐으면 다시 시작 [y/N]: ", false)
-	if err != nil {
-		return false, err
-	}
-	switch strings.ToLower(answer) {
-	case "y", "yes":
-		return true, nil
-	}
-	c.say("시작하지 않음. 멈춘 상태 유지")
-	return false, nil
-}
-
 func (c *CLI) work(ctx context.Context, o runOptions, runner *claude.Runner, log *slog.Logger, state *State, save func()) error {
 	// fail 은 워커를 만들기 전의 실패를 상태 파일에 남김.
 	fail := func(cause worker.Cause, err error) error {
@@ -167,6 +139,11 @@ func (c *CLI) work(ctx context.Context, o runOptions, runner *claude.Runner, log
 	cfg.Observe = func(s worker.Snapshot) {
 		state.Snapshot = s
 		save()
+	}
+	cfg.OnBilling = func(reason string) {
+		if err := writeBillingStop(c.Paths, reason); err != nil {
+			log.Error("billing stop not recorded, next run will not be held", "error", err)
+		}
 	}
 	w, err := worker.New(cfg, runner, log)
 	if err != nil {

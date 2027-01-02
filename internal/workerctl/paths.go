@@ -31,6 +31,9 @@ func (p Paths) CrashLog() string { return filepath.Join(p.Dir, "crash.log") }
 
 func (p Paths) ExtraLock() string { return filepath.Join(p.Dir, "extra.lock") }
 
+// BillingStop 은 추가 요금 때문에 멈춘 기록. 파일이 있으면 어떤 run 도 확인 없이 시작하지 않음.
+func (p Paths) BillingStop() string { return filepath.Join(p.Dir, "billing-stop") }
+
 // extraInstall 은 추가 워커의 식별값. 첫 워커의 정리 대상에서 제외.
 func (p Paths) extraInstall() string { return p.Install() + ".extra" }
 

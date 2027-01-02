@@ -525,7 +525,7 @@ func TestResolvePaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{p.Config(), p.State(), p.Lock(), p.Log(), p.CrashLog(), p.ClaudeEnv(), p.Plist} {
+	for _, path := range []string{p.Config(), p.State(), p.Lock(), p.Log(), p.CrashLog(), p.ClaudeEnv(), p.BillingStop(), p.Plist} {
 		if filepath.Dir(path) != home {
 			t.Errorf("SQUIDWARD_HOME 밖의 파일: %s", path)
 		}

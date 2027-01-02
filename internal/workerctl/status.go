@@ -28,6 +28,8 @@ type facts struct {
 	// alive 는 살아 있는 워커가 lock 을 보유.
 	alive bool
 	state *State
+	// billing 은 추가 요금 때문에 멈춘 기록. 없으면 nil.
+	billing *billingStop
 	// ping 은 지금 이 명령에서 확인한 결과.
 	ping   error
 	pinged bool
@@ -67,7 +69,7 @@ func evaluate(f facts) report {
 	}
 	var problems []problem
 	switch {
-	case !f.alive && (f.config.Server == "" || f.config.Token == ""):
+	case !f.alive && f.billing == nil && (f.config.Server == "" || f.config.Token == ""):
 		problems = []problem{{reason: "저장된 설정 없음", fixes: []string{"squidward worker setup"}, restart: true}}
 	case f.alive:
 		problems = append(environmentProblems(f), workerProblems(f)...)
@@ -168,6 +170,8 @@ func workerProblems(f facts) []problem {
 			problems = append(problems, problem{reason: "워커의 마지막 서버 요청 실패", fixes: []string{"squidward worker logs"}})
 		}
 		return problems
+	case f.billing != nil:
+		return []problem{{reason: "워커 멈춤: " + f.billing.reason, fixes: []string{"claude.ai Settings > Usage 에서 사용량 크레딧 끄기"}, restart: true}}
 	case st != nil && st.State == api.Stopped && st.Cause != worker.CauseShutdown:
 		p := problem{reason: "워커 멈춤: " + st.Reason, restart: true}
 		switch st.Cause {
@@ -175,8 +179,6 @@ func workerProblems(f facts) []problem {
 			p.fixes = []string{"squidward worker setup"}
 		case worker.CauseLogin:
 			p.fixes = tokenFixes
-		case worker.CauseBilling:
-			p.fixes = []string{"claude.ai Settings > Usage 에서 사용량 크레딧 끄기"}
 		}
 		return []problem{p}
 	case st != nil && st.State != api.Stopped:
@@ -209,6 +211,9 @@ func (c *CLI) status(ctx context.Context) error {
 	}
 	f.alive = locked(c.Paths)
 	if f.state, err = readState(c.Paths); err != nil {
+		return err
+	}
+	if f.billing, err = readBillingStop(c.Paths); err != nil {
 		return err
 	}
 	server := f.config.Server
@@ -272,7 +277,7 @@ func (c *CLI) print(f facts, server, dockerVersion string) {
 			mode = "백그라운드"
 		}
 		state += fmt.Sprintf(" (pid %d, %s)", st.PID, mode)
-	case st != nil && st.State == api.Stopped:
+	case f.billing != nil, st != nil && st.State == api.Stopped:
 		state = "멈춤"
 	}
 	row("상태", state)
