@@ -77,24 +77,50 @@ flowchart LR
 
 필요한 것:
 
+- macOS 또는 Linux. Windows에서는 빌드되지 않음
 - Go 1.27
 - LLM 머신에 Docker Engine 28.0 이상. 확인한 환경은 macOS의 Docker Desktop
 - Claude 구독과 `claude setup-token`으로 발급한 토큰. 발급에는 Claude Code 필요
 - API 크레딧만 쓰는 구성이면 Docker, 토큰, 워커 불필요([4](#4-api-크레딧-우선-사용-선택))
 
+저장소를 받아 빌드. 서버와 LLM 머신이 다르면 양쪽에서 실행.
+
 ```sh
+git clone https://github.com/zzzinho/squidward.git
+cd squidward
 go build ./cmd/squidward
+```
+
+설정하기 전에 동작부터 확인하려면 `scripts/api.sh` 실행. 가짜 Claude API로 API 처리, 크레딧 소진 뒤의 워커 배정, 복귀를 시험하며, 워커 역할은 스크립트가 대신함. Claude 토큰, API 키, Docker 불필요. 과금 없음. `curl`, `jq`, `openssl` 필요. 줄마다 `ok`로 시작하면 정상.
+
+```sh
+scripts/api.sh
 ```
 
 ### 1. 서버
 
-호출 프로그램과 LLM 머신이 모두 접속할 수 있는 곳에서 실행. 두 토큰은 서로 다른 값. 어떤 프로그램이 쓸지는 미리 정하지 않아도 되며, 프로그램이 쓸 API 키는 서버를 띄운 뒤 언제든 발급(3).
+호출 프로그램과 LLM 머신이 모두 접속할 수 있는 곳에서 실행. 어떤 프로그램이 쓸지는 미리 정하지 않아도 되며, 프로그램이 쓸 API 키는 서버를 띄운 뒤 언제든 발급(3).
+
+먼저 워커 토큰과 관리자 토큰을 만들어 본인만 읽을 수 있는 파일에 저장. 처음 한 번만 실행. 다시 실행하면 새 값으로 덮어씀.
 
 ```sh
+(umask 077; cat > ~/squidward-server.env <<EOF
 export SQUIDWARD_WORKER_TOKEN=$(openssl rand -hex 32)
 export SQUIDWARD_ADMIN_TOKEN=$(openssl rand -hex 32)
+EOF
+)
+```
+
+파일의 값을 읽어 서버 실행. 서버를 다시 시작할 때도 이 명령을 그대로 사용.
+
+```sh
+. ~/squidward-server.env
 ./squidward server
 ```
+
+- 값 확인은 `cat ~/squidward-server.env`. 워커 토큰은 LLM 머신의 `worker setup`(2)에, 관리자 토큰은 관리자 화면의 로그인(3)에 입력
+- 재시작할 때 같은 값 필요. 워커 토큰이 바뀌면 워커의 접속이 거절되고, 관리자 토큰이 바뀌면 관리자 화면에 다시 로그인해야 함
+- 두 토큰은 서로 다른 값
 
 기본 주소는 `http://127.0.0.1:8080`. 다른 머신에서 접속하려면 앞단에 TLS 리버스 프록시 필요.
 
@@ -306,12 +332,6 @@ export SQUIDWARD_ANTHROPIC_API_KEY=<API 키>
 SQUIDWARD_POC_CLAUDE_ENV=<토큰 파일> scripts/poc.sh
 ```
 
-가짜 Claude API로 API 처리, 워커 전환, 복귀를 확인하는 시험. 키와 과금 없음. `curl`, `jq`, `openssl` 필요.
-
-```sh
-scripts/api.sh
-```
-
 Claude 토큰 없이 격리만 확인하는 시험. 가짜 API를 사용하며 Docker 필요.
 
 ```sh
@@ -384,10 +404,11 @@ SQUIDWARD_ADMIN_TOKEN=... ./squidward server --addr ""
 - **서버 앞단에 TLS 필수.** 서버는 평문 HTTP로 수신. 리버스 프록시 없이 외부에 열면 토큰과 프롬프트가 그대로 노출.
 - **관리자 웹 UI 포트의 인터넷 공개 금지.** 보관 중인 모든 프롬프트와 결과가 보이는 화면. 원격 접속은 SSH 포트 포워딩이나 VPN 사용.
 - **API 처리를 켜면 프롬프트가 서버에서 Anthropic API로 전송.** Anthropic 키는 서버에만 두고 로그와 화면에 남기지 않음.
-- **프롬프트와 결과는 DB(SQLite 파일 또는 PostgreSQL)에 평문 저장.** 기본 보관 기간은 완료 후 7일.
+- **프롬프트와 결과는 DB(SQLite 파일 또는 PostgreSQL)에 평문 저장.** 자동 삭제가 아직 없어 완료 후에도 계속 보관([아직 없는 것](#아직-없는-것)).
 - **`claude`는 LLM 머신의 파일과 계정 정보에 접근 불가.** 작업마다 새 컨테이너에서 실행하고 폴더를 연결하지 않음. 그 머신의 다른 서비스와 인터넷에도 접속 불가, 나가는 곳은 Claude API뿐. 컨테이너에 있는 비밀은 Claude 토큰뿐이며, 도구와 파일 읽기를 꺼서 보호.
 - **요청에 담은 내용은 모두 LLM에 전달.** 맥락으로 넣을 문서의 선별은 호출 프로그램의 몫.
 - **회사 망에서는 조직 정책 확인이 먼저.** 프롬프트가 호출 환경 밖으로 나가는 구조.
+- **취약점은 공개 이슈가 아니라 비공개로 신고.** 방법은 [SECURITY.md](SECURITY.md).
 
 ### 동작
 
