@@ -331,6 +331,9 @@ func TestDockerVerdicts(t *testing.T) {
 			if got.Verdict != tt.verdict {
 				t.Errorf("got %+v, want %s", got, tt.verdict)
 			}
+			if strings.Contains(got.Reason, "host.docker.internal") {
+				t.Errorf("Reason 에 게이트웨이 주소: %q", got.Reason)
+			}
 		})
 	}
 }

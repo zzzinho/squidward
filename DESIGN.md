@@ -284,6 +284,7 @@ LLM 머신
 - 작업 컨테이너는 설치마다 하나인 `--internal` 네트워크에만 연결. `gateway_mode_ipv4=isolated`로 게이트웨이 주소도 없앰. 이 옵션이 없으면 Linux에서 게이트웨이 주소로 호스트에 닿을 가능성 [가정]. 필요 버전은 Docker Engine 28.0 이상 [문서](https://docs.docker.com/engine/release-notes/28/). 그보다 옛 버전이면 `start`가 이유를 알리고 시작하지 않음. IPv6은 끔
 - 밖으로 나가는 길은 같은 설치의 중계 컨테이너 하나. 작업 네트워크와 Docker 기본 네트워크에 함께 연결. 실행 이미지의 Node로 짧은 스크립트를 실행하고, 작업 컨테이너와 같은 제한에 메모리 128MB, 프로세스 64개 상한. Claude 토큰 파일은 전달하지 않음. 작업 네트워크에서만 접속을 받음
 - 통과시키는 목적지는 `api.anthropic.com:443` 하나. 토큰 파일에 `ANTHROPIC_BASE_URL`이 있으면 그 host:port로 대체. https 목적지는 CONNECT, http 목적지는 절대 URL 요청만 통과. `claude`는 http 주소에 CONNECT가 아니라 절대 URL 요청을 보냄 [측정]. 나머지는 403과 중계 로그 한 줄
+- `claude`의 오류 문구에는 `ANTHROPIC_BASE_URL`로 지정한 게이트웨이의 host:port가 담김 [측정]. 실패 이유는 호출자와 관리자 화면에 표시되므로, 워커가 그 주소를 `[게이트웨이]`로 바꿔 보고하고 나머지 문구는 그대로 둠
 - `claude`가 요청 처리와 별개로 보내는 통신(사용 통계, 오류 보고, 업데이트 확인 등)은 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`으로 끔 [문서](https://code.claude.com/docs/en/data-usage)
 - Docker 설정(`~/.docker/config.json`)의 `proxies`는 Docker가 중계 컨테이너에 넣은 값 [문서](https://docs.docker.com/engine/cli/proxy/)을 중계가 상위 프록시로 사용. `http://` 프록시만 지원하고 Basic 인증과 `noProxy` 적용. 작업 컨테이너의 프록시 변수는 대·소문자 모두 덮어씀. 바꾼 설정은 워커를 다시 시작해야 반영
 - 작업을 가져오기 전마다 중계를 확인(정상이면 `docker inspect` 한 번). 없거나 죽었거나 목적지가 바뀌었으면 다시 만듦

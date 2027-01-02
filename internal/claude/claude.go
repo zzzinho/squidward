@@ -86,8 +86,11 @@ func (r *Runner) Run(ctx context.Context, req api.JobRequest, chunk func(string)
 	}
 
 	out := &events{chunk: chunk}
+	mask := r.gatewayMask()
 	// 중단이나 실패로 끝난 실행에도 과금 상태는 전달.
 	defer func() {
+		// Reason 은 호출자에게 보이는 값. claude 의 오류 문구에는 게이트웨이 주소가 담김.
+		result.Reason = mask(result.Reason)
 		if subscription {
 			result.Billing = out.billing()
 		}

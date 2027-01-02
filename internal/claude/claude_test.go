@@ -543,6 +543,55 @@ func TestPrepareRelay(t *testing.T) {
 	}
 }
 
+func TestGatewayMask(t *testing.T) {
+	tests := []struct {
+		name, baseURL, message, want string
+	}{
+		{"host:port 만 가리고 원인은 남김", "http://gw.test:8080", "API Error: 500 down. check your inference gateway (gw.test:8080).", "API Error: 500 down. check your inference gateway ([게이트웨이])."},
+		{"URL 은 경로와 계정까지 가림", "https://op:pa@ss@gw.test/tenant-7/", "bad URL: https://op:pa@ss@gw.test/tenant-7/v1/messages", "bad URL: [게이트웨이]/v1/messages"},
+		{"설정과 대소문자나 포트 표기가 달라도 가림", "https://GW.test", "GW.TEST, gw.test:443, https://gw.test", "[게이트웨이], [게이트웨이], [게이트웨이]"},
+		{"조사, 이스케이프, 하위 도메인에 붙은 host 도 가림", "http://gw.test", `gw.test에 접속 실패 \ngw.test a.gw.test`, `[게이트웨이]에 접속 실패 \n[게이트웨이] a.[게이트웨이]`},
+		{"host 의 점은 다른 글자와 같지 않음", "http://10.0.0.1:80", "10.0.0.1 10a0b0c1", "[게이트웨이] 10a0b0c1"},
+		{"짧은 host 는 낱말 전체일 때만 가림", "http://opus:8080", "claude-opus-5-6 opuscule opus opus:8080 http://opus/v1 opus.", "claude-opus-5-6 opuscule [게이트웨이] [게이트웨이] [게이트웨이]/v1 [게이트웨이]."},
+		{"IPv6 은 줄인 표기와 괄호 유무에 관계없이 가림", "http://[FD00:0:0:0:0:0:0:1]:8080", "[fd00::1]:8080 fd00::1 http://[fd00:0:0:0:0:0:0:1]:8080/v1", "[게이트웨이] [게이트웨이] [게이트웨이]/v1"},
+		{"host 끝의 점은 있으나 없으나 가림", "http://gw.test.:8080", "gw.test.:8080 gw.test:8080", "[게이트웨이] [게이트웨이]"},
+		{"게이트웨이가 없으면 문구를 바꾸지 않음", "", "Unable to connect to https://api.anthropic.com:443", "Unable to connect to https://api.anthropic.com:443"},
+		{"기본 주소를 직접 적어도 문구를 바꾸지 않음", "https://api.anthropic.com", "Unable to connect to api.anthropic.com", "Unable to connect to api.anthropic.com"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &Runner{EnvFile: filepath.Join(t.TempDir(), "claude.env")}
+			if err := os.WriteFile(r.EnvFile, []byte("ANTHROPIC_BASE_URL="+tt.baseURL+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.gatewayMask()(tt.message); got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRunHidesGateway(t *testing.T) {
+	tests := []struct {
+		name, run, reason, output string
+	}{
+		{"실패한 이유에서 게이트웨이를 가림", `echo '{"type":"result","is_error":true,"api_error_status":500,"result":"down (gw.test:8080)"}'; exit 1`, "down ([게이트웨이])", ""},
+		{"성공한 결과 본문은 바꾸지 않음", `echo '{"type":"result","is_error":false,"result":"see gw.test:8080"}'`, "", "see gw.test:8080"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, _ := fakeDocker(t, fake{run: tt.run})
+			if err := os.WriteFile(r.EnvFile, []byte("ANTHROPIC_BASE_URL=http://gw.test:8080\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got := r.Run(context.Background(), api.JobRequest{Model: "m", Prompt: "p"}, nil)
+			if got.Reason != tt.reason || got.Output != tt.output {
+				t.Errorf("got (%q, %q), want (%q, %q)", got.Reason, got.Output, tt.reason, tt.output)
+			}
+		})
+	}
+}
+
 func TestTarget(t *testing.T) {
 	tests := []struct {
 		name, env, want string

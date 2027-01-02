@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -55,8 +57,8 @@ func CheckVersion(version string) error {
 func (r *Runner) networkName() string { return "squidward-net-" + r.Install }
 func (r *Runner) relayName() string   { return "squidward-relay-" + r.Install }
 
-// target 은 중계가 통과시키는 목적지 하나. claude.env 의 ANTHROPIC_BASE_URL 이 있으면 그 주소.
-func (r *Runner) target() (string, error) {
+// gateway 는 claude.env 의 ANTHROPIC_BASE_URL. 없으면 nil.
+func (r *Runner) gateway() (*url.URL, error) {
 	// 읽지 못하는 토큰 파일은 Run 이 보고.
 	b, _ := os.ReadFile(r.EnvFile)
 	base := ""
@@ -66,17 +68,63 @@ func (r *Runner) target() (string, error) {
 		}
 	}
 	if base == "" {
-		return defaultAPI, nil
+		return nil, nil
 	}
 	u, err := url.Parse(base)
 	if err != nil || u.Hostname() == "" || u.Scheme != "http" && u.Scheme != "https" {
-		return "", errBaseURL
+		return nil, errBaseURL
+	}
+	return u, nil
+}
+
+// target 은 중계가 통과시키는 목적지 하나. claude.env 의 ANTHROPIC_BASE_URL 이 있으면 그 주소.
+func (r *Runner) target() (string, error) {
+	u, err := r.gateway()
+	if err != nil {
+		return "", err
+	}
+	if u == nil {
+		return defaultAPI, nil
 	}
 	port := u.Port()
 	if port == "" {
 		port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
 	}
 	return u.Scheme + "://" + net.JoinHostPort(strings.ToLower(u.Hostname()), port), nil
+}
+
+// gatewayMask 는 글에서 지정한 게이트웨이의 주소를 가리는 함수. 기본 목적지면 글을 그대로 둠.
+func (r *Runner) gatewayMask() func(string) string {
+	u, err := r.gateway()
+	if target, _ := r.target(); err != nil || u == nil || target == defaultAPI {
+		return func(text string) string { return text }
+	}
+	host := strings.TrimSuffix(u.Hostname(), ".")
+	names := regexp.QuoteMeta(host)
+	// claude 는 IPv6 을 줄인 표기로 출력.
+	if ip, err := netip.ParseAddr(host); err == nil {
+		names += "|" + regexp.QuoteMeta(ip.String())
+	}
+	address := regexp.MustCompile(`(?i)(?:https?://(?:[^\s/]*@)?)?\[?(` + names + `)\]?(?:\.?:\d+)?(?:` +
+		regexp.QuoteMeta(strings.TrimRight(u.EscapedPath(), "/")) + `)?`)
+	// 점이 없는 짧은 host 는 모델 이름 같은 다른 낱말의 일부일 수 있음.
+	short := !strings.ContainsAny(host, ".:")
+	return func(text string) string {
+		var b strings.Builder
+		end := 0
+		for _, m := range address.FindAllStringSubmatchIndex(text, -1) {
+			if short && (m[2] > 0 && wordByte(text[m[2]-1]) || m[3] < len(text) && wordByte(text[m[3]])) {
+				continue
+			}
+			b.WriteString(text[end:m[0]] + "[게이트웨이]")
+			end = m[1]
+		}
+		return b.String() + text[end:]
+	}
+}
+
+func wordByte(c byte) bool {
+	return c == '-' || c == '_' || '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
 }
 
 func relayConfig(target string) string {
