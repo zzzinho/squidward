@@ -157,6 +157,8 @@ func (r *Runner) container(ctx context.Context, stdin io.Reader, stdout io.Write
 		"--read-only", "--tmpfs", "/tmp", "--tmpfs", "/home/claude:uid=10001,gid=10001,mode=0700",
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--memory", "1g", "--pids-limit", "256",
+		// 출력은 LLM 의 답. 데몬의 기본 드라이버가 journald 나 syslog 면 컨테이너를 지워도 호스트에 남음.
+		"--log-driver", "none",
 		"--env-file", r.EnvFile, "--env", "CLAUDE_CODE_MAX_RETRIES=" + maxRetries,
 		"--env", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
 		"--network", r.networkName(),

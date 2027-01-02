@@ -227,6 +227,7 @@ func TestDockerIsolation(t *testing.T) {
 			SecurityOpt    []string
 			Memory         int64
 			PidsLimit      int64
+			LogConfig      struct{ Type string }
 		}
 	}
 	if err := json.Unmarshal([]byte(dockerCmd(t, "inspect", ids[0])), &inspect); err != nil {
@@ -250,6 +251,11 @@ func TestDockerIsolation(t *testing.T) {
 		}
 		if env := strings.Join(c.Config.Env, "\n"); !strings.Contains(env, "HTTPS_PROXY="+proxyURL) || strings.Contains(env, "worker-token") || strings.Contains(env, os.Getenv("HOME")) {
 			t.Errorf("env = %s", env)
+		}
+	})
+	t.Run("출력을 Docker 로그에 남기지 않음", func(t *testing.T) {
+		if h.LogConfig.Type != "none" {
+			t.Errorf("로그 드라이버 = %q", h.LogConfig.Type)
 		}
 	})
 	t.Run("요청 본문에 호스트의 정보 없음", func(t *testing.T) {
