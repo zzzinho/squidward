@@ -128,12 +128,12 @@ func (c *CLI) saveToken(token string) error {
 // ask 는 한 줄 입력. 뒤의 질문이 쓸 stdin 을 남기도록 한 바이트씩 읽음.
 func (c *CLI) ask(ctx context.Context, label string, secret bool) (string, error) {
 	fmt.Fprint(c.Out, label)
-	if !c.interactive() {
+	fd := int(c.In.Fd())
+	if !term.IsTerminal(fd) {
 		line, err := readLine(c.In)
 		c.say("")
 		return line, err
 	}
-	fd := int(c.In.Fd())
 	state, err := term.GetState(fd)
 	if err != nil {
 		return "", err

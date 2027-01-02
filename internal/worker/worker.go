@@ -113,6 +113,9 @@ func Version() string {
 type Config struct {
 	// Observe 는 상태가 바뀔 때마다 호출. 호출은 겹치지 않음.
 	Observe func(Snapshot)
+	// OnBilling 은 추가 요금 신호로 정지가 정해지면 작업의 보고보다 먼저 호출. 그 뒤 프로세스가 죽어도
+	// 정지 기록을 남기기 위함. 두 통로에서 동시에 호출 가능.
+	OnBilling func(reason string)
 
 	// Name 은 관리자 화면에 보이는 워커 이름.
 	Name          string
@@ -452,6 +455,9 @@ func (w *Worker) handle(ctx context.Context, claim *api.Claim) llm.Result {
 	// 다른 통로가 새 작업을 실행하지 않도록 보고 전에 표시.
 	if result.Billing != "" {
 		w.log.Warn("extra usage possible, stopping", "job", claim.ID)
+		if w.cfg.OnBilling != nil {
+			w.cfg.OnBilling(result.Billing)
+		}
 		w.update(func() { w.billing = result.Billing })
 	}
 	// 다른 통로가 새 작업을 가져가지 않도록 보고 전에 휴식 시작.

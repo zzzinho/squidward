@@ -37,10 +37,6 @@ func runFlags(fs *flag.FlagSet) *runOptions {
 
 // run 은 워커를 이 프로세스에서 실행.
 func (c *CLI) run(ctx context.Context, o runOptions) error {
-	release, err := acquireLock(c.Paths)
-	if err != nil {
-		return err
-	}
 	var out io.Writer = os.Stderr
 	if o.service {
 		// launchd 가 이어 쓰는 파일이라 시작할 때만 비움.
@@ -51,12 +47,16 @@ func (c *CLI) run(ctx context.Context, o runOptions) error {
 	}
 	log := slog.New(slog.NewTextHandler(out, nil))
 
-	if o.service && release != nil {
-		if held, _ := readState(c.Paths); held.heldForBilling() {
-			release()
-			log.Warn("추가 요금 때문에 멈춘 상태 유지. squidward worker start 로 다시 시작")
-			return nil
-		}
+	// lock 을 쥐지 못할 추가 워커도 막도록 먼저 확인.
+	if ok, err := c.passBillingStop(ctx, o.service); err != nil && o.service {
+		log.Error("worker not started", "reason", err.Error())
+		return nil
+	} else if !ok {
+		return err
+	}
+	release, err := acquireLock(c.Paths)
+	if err != nil {
+		return err
 	}
 
 	_, exeID, err := c.Executable()
@@ -139,6 +139,11 @@ func (c *CLI) work(ctx context.Context, o runOptions, runner *claude.Runner, log
 	cfg.Observe = func(s worker.Snapshot) {
 		state.Snapshot = s
 		save()
+	}
+	cfg.OnBilling = func(reason string) {
+		if err := writeBillingStop(c.Paths, reason); err != nil {
+			log.Error("billing stop not recorded, next run will not be held", "error", err)
+		}
 	}
 	w, err := worker.New(cfg, runner, log)
 	if err != nil {

@@ -47,11 +47,17 @@ func (c *CLI) start(ctx context.Context, bin string) error {
 		if st != nil && st.PID == info.PID && st.State != api.Stopped && locked(c.Paths) {
 			// docker 를 못 찾는 셸에서 부른 경우는 실행 중인 것을 그대로 둠.
 			same := st.ConfigRevision == cfg.Revision && st.Executable == exeID && (lookErr != nil || st.Docker == path)
-			if same {
+			// 추가 워커가 남긴 정지 기록은 아래에서 점검한 뒤 해제.
+			stop, err := readBillingStop(c.Paths)
+			held := stop != nil || err != nil
+			if same && !held {
 				c.say("이미 실행 중 (pid %d). 상태: squidward worker status", info.PID)
 				return nil
 			}
 			restart = "설정이나 실행 파일이 바뀌어 다시 시작"
+			if held {
+				restart = "추가 요금 정지를 해제하고 다시 시작"
+			}
 			if st.JobID != "" || st.StreamJobID != "" {
 				restart += ". 하던 작업은 서버에 반납"
 			}
@@ -79,13 +85,8 @@ func (c *CLI) start(ctx context.Context, bin string) error {
 	if err := createPrivate(c.Paths.CrashLog()); err != nil {
 		return err
 	}
-	if held, err := readState(c.Paths); err != nil {
+	if err := clearBillingStop(c.Paths); err != nil {
 		return err
-	} else if held.heldForBilling() {
-		held.Cause = ""
-		if err := writeState(c.Paths, *held); err != nil {
-			return err
-		}
 	}
 	if err := c.Service.Install(ctx, spec); err != nil {
 		return err

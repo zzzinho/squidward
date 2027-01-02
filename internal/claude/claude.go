@@ -235,7 +235,7 @@ type rateLimit struct {
 
 // billing 은 추가 요금이 생겼거나 생길 수 있는 이유. 이벤트가 없으면 알 수 없어 빈 값.
 func (e *events) billing() string {
-	const fix = ". claude.ai Settings > Usage 에서 사용량 크레딧을 끈 뒤 `squidward worker start`"
+	const fix = ". claude.ai Settings > Usage 에서 사용량 크레딧을 끈 뒤 LLM 머신의 터미널에서 워커 다시 시작"
 	switch {
 	case e.limit.IsUsingOverage:
 		return "추가 요금 발생: 구독 한도를 넘은 요청이 사용량 크레딧에 청구됨" + fix

@@ -54,7 +54,9 @@ type CLI struct {
 	Ping     func(ctx context.Context, server, token string) error
 	Getenv   func(string) string
 	In       *os.File
-	Out      io.Writer
+	// Interactive 는 사람이 In 으로 답할 수 있는지 확인.
+	Interactive func() bool
+	Out         io.Writer
 	// Executable 은 서비스가 실행할 squidward 와 그 파일의 식별값.
 	Executable func() (path, id string, err error)
 	// StartWait 는 start 가 워커의 서버 접속을 기다리는 상한.
@@ -72,13 +74,14 @@ func New() (*CLI, error) {
 		Sandbox: func(docker, install string, progress io.Writer) Sandbox {
 			return &claude.Runner{Docker: docker, Install: install, Progress: progress}
 		},
-		LookPath:   lookPath,
-		Ping:       Ping,
-		Getenv:     os.Getenv,
-		In:         os.Stdin,
-		Out:        os.Stdout,
-		Executable: executable,
-		StartWait:  15 * time.Second,
+		LookPath:    lookPath,
+		Ping:        Ping,
+		Getenv:      os.Getenv,
+		In:          os.Stdin,
+		Interactive: func() bool { return term.IsTerminal(int(os.Stdin.Fd())) },
+		Out:         os.Stdout,
+		Executable:  executable,
+		StartWait:   15 * time.Second,
 	}
 	if runtime.GOOS == "darwin" {
 		c.Service = service.NewLaunchd(paths.Label, paths.Plist)
@@ -162,6 +165,3 @@ func (c *CLI) Command(ctx context.Context, args []string) error {
 }
 
 func (c *CLI) say(format string, args ...any) { fmt.Fprintf(c.Out, format+"\n", args...) }
-
-// interactive 는 입력이 터미널인지 확인.
-func (c *CLI) interactive() bool { return term.IsTerminal(int(c.In.Fd())) }

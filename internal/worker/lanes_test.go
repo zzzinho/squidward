@@ -320,16 +320,20 @@ func TestBillingReturnsClaimDuringReport(t *testing.T) {
 	f := newFakeServer(t)
 	f.longPoll = true
 	// 첫 작업의 보고가 끝나기 전, 이미 보낸 stream claim 이 작업을 받는 상황.
+	var recorded atomic.Value
 	f.finishing = func(id string) {
 		if id != "a" {
 			return
+		}
+		if recorded.Load() != "credits on" {
+			t.Errorf("보고할 때 OnBilling = %v", recorded.Load())
 		}
 		f.stream <- streamJob("s")
 		eventually(t, "stream 작업의 finish", func() bool { _, ok := f.outcome("s"); return ok })
 	}
 	f.async <- asyncJob("a")
 	var streamRan atomic.Bool
-	_, wait := start(t, Config{Server: f.url}, jobRunner(func(_ context.Context, req api.JobRequest, _ func(string)) llm.Result {
+	_, wait := start(t, Config{Server: f.url, OnBilling: func(reason string) { recorded.Store(reason) }}, jobRunner(func(_ context.Context, req api.JobRequest, _ func(string)) llm.Result {
 		if req.Stream {
 			streamRan.Store(true)
 		}
