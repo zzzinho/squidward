@@ -118,19 +118,29 @@ func TestRunCommand(t *testing.T) {
 	}
 }
 
-func TestBillingStopHoldsUntilStart(t *testing.T) {
+func TestBillingStopHoldsUntilConfirmed(t *testing.T) {
 	held := State{PID: 7, Service: true, Snapshot: worker.Snapshot{State: api.Stopped, Cause: worker.CauseBilling, Reason: "추가 요금 발생"}}
 	other := held
 	other.Cause = worker.CauseToken
 	tests := []struct {
-		name  string
-		state State
-		args  []string
-		runs  bool
+		name     string
+		state    State
+		args     []string
+		terminal bool
+		stdin    string
+		runs     bool
+		says     []string
+		wantErr  bool
 	}{
-		{"로그인 때의 자동 시작은 멈춘 채로 둠", held, []string{"run", "--service"}, false},
-		{"다른 이유로 멈췄으면 자동 시작", other, []string{"run", "--service"}, true},
-		{"터미널에서 직접 실행하면 시작", held, []string{"run"}, true},
+		{name: "로그인 때의 자동 시작은 멈춘 채로 둠", state: held, args: []string{"run", "--service"}},
+		{name: "다른 이유로 멈췄으면 자동 시작", state: other, args: []string{"run", "--service"}, runs: true},
+		{name: "터미널이 아니면 입력과 무관하게 거절하고 해결 방법 안내", state: held, args: []string{"run"}, stdin: "y\n",
+			says: []string{"추가 요금 발생", "터미널에서 `squidward worker run`"}, wantErr: true},
+		{name: "터미널에서 예로 답하면 시작", state: held, args: []string{"run"}, terminal: true, stdin: "y\n",
+			runs: true, says: []string{"추가 요금 발생"}, wantErr: true},
+		{name: "터미널에서 아니오로 답하면 멈춘 채로 둠", state: held, args: []string{"run"}, terminal: true, stdin: "n\n"},
+		{name: "터미널에서 답 없이 입력이 끝나면 멈춘 채로 둠", state: held, args: []string{"run"}, terminal: true},
+		{name: "다른 이유로 멈췄으면 터미널이 아니어도 시작", state: other, args: []string{"run"}, runs: true, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -138,7 +148,17 @@ func TestBillingStopHoldsUntilStart(t *testing.T) {
 			w.dockerMissing = true
 			w.save(saved)
 			w.live(tt.state)
-			w.command(tt.args...)
+			w.terminal = tt.terminal
+			w.stdin(tt.stdin)
+			text, err := w.command(tt.args...)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("run = %v", err)
+			}
+			for _, want := range tt.says {
+				if !strings.Contains(text, want) {
+					t.Errorf("출력에 %q 없음:\n%s", want, text)
+				}
+			}
 			got, err := readState(w.cli.Paths)
 			if err != nil {
 				t.Fatal(err)

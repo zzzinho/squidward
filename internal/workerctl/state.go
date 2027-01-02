@@ -25,7 +25,7 @@ type State struct {
 	ConfigRevision string `json:"config_revision"`
 }
 
-// heldForBilling 은 추가 요금 때문에 멈춘 상태. 로그인 때의 자동 시작으로는 풀리지 않고 start 만 해제.
+// heldForBilling 은 추가 요금 때문에 멈춘 상태. start 나 터미널에서 확인한 run 만 해제.
 func (s *State) heldForBilling() bool {
 	return s != nil && s.State == api.Stopped && s.Cause == worker.CauseBilling
 }

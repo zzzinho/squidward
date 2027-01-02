@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/zzzinho/squidward/internal/api"
@@ -51,11 +52,19 @@ func (c *CLI) run(ctx context.Context, o runOptions) error {
 	}
 	log := slog.New(slog.NewTextHandler(out, nil))
 
-	if o.service && release != nil {
-		if held, _ := readState(c.Paths); held.heldForBilling() {
+	if release != nil {
+		held, _ := readState(c.Paths)
+		switch {
+		case !held.heldForBilling():
+		case o.service:
 			release()
 			log.Warn("추가 요금 때문에 멈춘 상태 유지. squidward worker start 로 다시 시작")
 			return nil
+		default:
+			if ok, err := c.confirmBilling(ctx, held.Reason); !ok {
+				release()
+				return err
+			}
 		}
 	}
 
@@ -104,6 +113,25 @@ func (c *CLI) run(ctx context.Context, o runOptions) error {
 		log.Error("worker stopped", "reason", err.Error())
 	}
 	return nil
+}
+
+// confirmBilling 은 추가 요금 때문에 멈춘 워커를 다시 시작할지 터미널의 사람에게 확인. 사람이 없으면
+// 오류라, 서비스 관리자가 되풀이해 실행해도 작업을 가져오지 않음.
+func (c *CLI) confirmBilling(ctx context.Context, reason string) (bool, error) {
+	if !c.Interactive() {
+		return false, fmt.Errorf("추가 요금 때문에 멈춘 상태 유지: %s\n다음: 사용량 크레딧을 끈 뒤 터미널에서 `squidward worker run` 을 실행해 확인", reason)
+	}
+	c.say("추가 요금 때문에 멈춘 워커: %s", reason)
+	answer, err := c.ask(ctx, "사용량 크레딧을 껐으면 다시 시작 [y/N]: ", false)
+	if err != nil {
+		return false, err
+	}
+	switch strings.ToLower(answer) {
+	case "y", "yes":
+		return true, nil
+	}
+	c.say("시작하지 않음. 멈춘 상태 유지")
+	return false, nil
 }
 
 func (c *CLI) work(ctx context.Context, o runOptions, runner *claude.Runner, log *slog.Logger, state *State, save func()) error {

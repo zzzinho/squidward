@@ -30,6 +30,8 @@ type world struct {
 	cli *CLI
 	out bytes.Buffer
 	env map[string]string
+	// terminal 은 입력이 터미널인 것처럼 동작.
+	terminal bool
 
 	info      service.Info
 	installed []service.Spec
@@ -77,10 +79,11 @@ func newWorld(t *testing.T) *world {
 			w.pinged = append(w.pinged, server+" "+token)
 			return w.pingErr
 		},
-		Getenv:     func(k string) string { return w.env[k] },
-		Out:        &w.out,
-		Executable: func() (string, string, error) { return "/opt/bin/squidward", w.exeID, nil },
-		StartWait:  200 * time.Millisecond,
+		Getenv:      func(k string) string { return w.env[k] },
+		Interactive: func() bool { return w.terminal },
+		Out:         &w.out,
+		Executable:  func() (string, string, error) { return "/opt/bin/squidward", w.exeID, nil },
+		StartWait:   200 * time.Millisecond,
 	}
 	t.Cleanup(w.die)
 	w.tokenFile(string(claude.SetToken(nil, claudeToken, time.Now())))
